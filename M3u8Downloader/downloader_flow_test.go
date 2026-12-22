@@ -257,6 +257,10 @@ func TestDownloadConcurrentFailureNoPanic(t *testing.T) {
 	md.SetSaveDirectory(tmpDir)
 	md.SetNumOfThread(8)
 
+	oldDelay := retryBaseDelay
+	retryBaseDelay = 0
+	t.Cleanup(func() { retryBaseDelay = oldDelay })
+
 	err := md.Download()
 	if err == nil {
 		t.Fatal("Download() error = nil, want non-nil when all segments fail")
@@ -321,8 +325,18 @@ func TestDownloadEarlyFailureManySegmentsNoLeak(t *testing.T) {
 	md.SetNumOfThread(4)
 	md.SetIfShowTheBar(true)
 
+	oldDelay := retryBaseDelay
+	retryBaseDelay = 0
+	t.Cleanup(func() { retryBaseDelay = oldDelay })
+
 	if err := md.Download(); err == nil {
 		t.Fatal("Download() error = nil, want non-nil")
+	}
+	if md.DefaultDownload() {
+		t.Fatal("DefaultDownload() = true, want false")
+	}
+	if md.LastError() == nil {
+		t.Fatal("LastError() = nil, want non-nil after DefaultDownload failure")
 	}
 }
 
@@ -351,6 +365,25 @@ func TestBarMonotonicAndReaches100(t *testing.T) {
 	}
 	if seen[0] != 50 || seen[1] != 100 {
 		t.Fatalf("percents = %v, want [50 100]", seen)
+	}
+}
+
+func TestBarUpdateWithBytes(t *testing.T) {
+	bar := NewBar(10).(*__bar)
+	bar.UpdateWithBytes(5, 1024*1024)
+	bar.UpdateWithBytes(10, 2*1024*1024)
+	bar.Finish()
+	if got := formatBytesPerSec(2 * 1024 * 1024); got != "2.0 MB/s" {
+		t.Fatalf("formatBytesPerSec(2MB) = %q, want %q", got, "2.0 MB/s")
+	}
+	if got := formatBytesPerSec(1536); got != "1.5 KB/s" {
+		t.Fatalf("formatBytesPerSec(1.5KB) = %q, want %q", got, "1.5 KB/s")
+	}
+	if got := formatETA(65 * 1e9); got != "01:05" {
+		t.Fatalf("formatETA(65s) = %q, want %q", got, "01:05")
+	}
+	if got := formatETA(3665 * 1e9); got != "1:01:05" {
+		t.Fatalf("formatETA(3665s) = %q, want %q", got, "1:01:05")
 	}
 }
 

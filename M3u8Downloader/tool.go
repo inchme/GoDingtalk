@@ -117,17 +117,26 @@ func getUnixTimeAndToByte() string {
 	return fmt.Sprintf("%d", time.Now().Unix())
 }
 
-// ResolveURL 处理Url
+// ResolveURL 处理Url，使用标准库 ResolveReference 兼容带签名参数的 CDN 链接
 func ResolveURL(u *url.URL, p string) string {
 	if strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "http://") {
 		return p
 	}
+	if u != nil {
+		if ref, err := url.Parse(p); err == nil {
+			return u.ResolveReference(ref).String()
+		}
+	}
 	var baseURL string
-	if strings.Index(p, "/") == 0 {
+	if strings.HasPrefix(p, "/") {
 		baseURL = u.Scheme + "://" + u.Host
 	} else {
 		tU := u.String()
-		baseURL = tU[0:strings.LastIndex(tU, "/")]
+		if idx := strings.LastIndex(tU, "/"); idx >= 0 {
+			baseURL = tU[:idx]
+		} else {
+			baseURL = tU
+		}
 	}
 	return baseURL + path.Join("/", p)
 }

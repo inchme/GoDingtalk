@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号标签（例如 v2.7.0）'
+        required: true
+        default: 'v2.7.0'
 
 permissions:
   contents: write
@@ -18,9 +24,15 @@ jobs:
         with:
           go-version: '1.25'
 
+      - name: Resolve version
+        id: meta
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build binaries
         run: |
-          VERSION=${GITHUB_REF_NAME}
+          VERSION="${{ steps.meta.outputs.version }}"
           PROJECT_NAME="GoDingtalk"
           mkdir -p build
 
@@ -34,5 +46,6 @@ jobs:
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.version }}
           files: build/*
           generate_release_notes: true

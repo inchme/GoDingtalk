@@ -99,3 +99,81 @@ func TestPKCS5Padding(t *testing.T) {
 		t.Fatalf("pkcs5UnPadding() = %q, want %q", unpadded, plain)
 	}
 }
+
+func TestParseLinesBOMAndTruncatedStreamInf(t *testing.T) {
+	t.Run("utf8 bom header accepted", func(t *testing.T) {
+		got, err := parseLines([]string{"\ufeff#EXTM3U", "seg.ts"})
+		if err != nil {
+			t.Fatalf("parseLines() error = %v", err)
+		}
+		if len(got.Segments) != 1 || got.Segments[0].URI != "seg.ts" {
+			t.Fatalf("Segments = %+v", got.Segments)
+		}
+	})
+
+	t.Run("truncated stream inf returns error without panic", func(t *testing.T) {
+		_, err := parseLines([]string{"#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=123"})
+		if !errors.Is(err, errorMap[InvalidM3u8Exception]) {
+			t.Fatalf("parseLines() error = %v, want %v", err, errorMap[InvalidM3u8Exception])
+		}
+	})
+}
+
+func TestAES128DecryptHLSIVAndInvalidInput(t *testing.T) {
+	key := []byte("1234567890abcdef")
+	plain := []byte("hello hls video!")
+
+	t.Run("hex IV roundtrip", func(t *testing.T) {
+		iv := []byte("0x00000000000000000000000000000001")
+		enc, err := AES128Encrypt(plain, key, iv)
+		if err != nil {
+			t.Fatalf("AES128Encrypt() error = %v", err)
+		}
+		dec, err := AES128Decrypt(enc, key, iv)
+		if err != nil {
+			t.Fatalf("AES128Decrypt() error = %v", err)
+		}
+		if !bytes.Equal(dec, plain) {
+			t.Fatalf("decrypted = %q, want %q", dec, plain)
+		}
+	})
+
+	t.Run("odd length hex IV", func(t *testing.T) {
+		iv := []byte("0x1")
+		enc, err := AES128Encrypt(plain, key, iv)
+		if err != nil {
+			t.Fatalf("AES128Encrypt() error = %v", err)
+		}
+		dec, err := AES128Decrypt(enc, key, iv)
+		if err != nil {
+			t.Fatalf("AES128Decrypt() error = %v", err)
+		}
+		if !bytes.Equal(dec, plain) {
+			t.Fatalf("decrypted = %q, want %q", dec, plain)
+		}
+	})
+
+	t.Run("short non-hex IV returns error", func(t *testing.T) {
+		if _, err := AES128Decrypt(make([]byte, 16), key, []byte("short")); err == nil {
+			t.Fatal("expected error for short non-hex IV")
+		}
+	})
+
+	t.Run("non-block-multiple ciphertext returns error", func(t *testing.T) {
+		if _, err := AES128Decrypt([]byte("badlen"), key, nil); err == nil {
+			t.Fatal("expected error for invalid ciphertext length")
+		}
+	})
+
+	t.Run("corrupted padding returns error", func(t *testing.T) {
+		enc, err := AES128Encrypt(plain, key, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enc[len(enc)-1] ^= 0xff
+		if _, err := AES128Decrypt(enc, key, nil); err == nil {
+			t.Fatal("expected error for corrupted padding")
+		}
+	})
+}
+

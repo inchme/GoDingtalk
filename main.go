@@ -111,15 +111,39 @@ func normalizePathForRuntime(path string) string {
 // 预编译为包级变量全局复用，避免每次调用 sanitizeFileName 都重新编译正则。
 var sanitizeInvalidChars = regexp.MustCompile(`[\\/:*?"<>|]`)
 
-// sanitizeFileName 清理文件名中的非法字符，替换为下划线
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+// sanitizeFileName 清理文件名中的非法字符并兼容 Windows 命名限制
 func sanitizeFileName(fileName string) string {
-	// 经过测试，只有以下字符会影响文件路径创建：/ \ : * ? " < > |
-	// 空格和反引号不会影响，所以不需要清理
-	sanitized := sanitizeInvalidChars.ReplaceAllString(fileName, "_")
+	var b strings.Builder
+	b.Grow(len(fileName))
+	for _, r := range fileName {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	sanitized := sanitizeInvalidChars.ReplaceAllString(b.String(), "_")
+	// Windows 不允许文件名以空格或点结尾
+	sanitized = strings.TrimRight(sanitized, " .")
 
 	// 如果清理后为空字符串，使用默认名称
 	if sanitized == "" {
-		sanitized = "unnamed_video"
+		return "unnamed_video"
+	}
+
+	// 避开 Windows 保留设备名（如 CON / NUL / COM1）
+	base := sanitized
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	if _, reserved := windowsReservedNames[strings.ToUpper(base)]; reserved {
+		sanitized = "_" + sanitized
 	}
 
 	return sanitized
@@ -279,24 +303,70 @@ func findFFmpeg() (string, error) {
 	return "", fmt.Errorf("未找到 ffmpeg，请安装 FFmpeg 并加入 PATH，或将 ffmpeg 可执行文件放到程序所在目录（用于视频格式转换）")
 }
 
-// ffmpeg 把ts转换mp4
+func moveFileAtomically(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// 跨分区移动回退：先写入 dst.part 并 sync，再原子重命名覆盖目标文件
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	partPath := dst + ".part"
+	out, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	_ = in.Close()
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(partPath)
+		if copyErr != nil {
+			return copyErr
+		}
+		if syncErr != nil {
+			return syncErr
+		}
+		return closeErr
+	}
+	if err := os.Rename(partPath, dst); err != nil {
+		_ = os.Remove(partPath)
+		return err
+	}
+	_ = os.Remove(src)
+	return nil
+}
+
+// ffmpeg 把ts转换mp4（先输出到临时文件，转换成功后再原子移动到目标路径，避免残缺 mp4）
 func ffmpeg(name, tempDir, saveDir string) error {
 	fmt.Println("正在转换ts为mp4...")
 
 	// 清理文件名中的非法字符
 	sanitizedVideoName := sanitizeFileName(name)
 	tsPath := filepath.Join(tempDir, sanitizedVideoName+".ts")
+	tempMP4Path := filepath.Join(tempDir, sanitizedVideoName+".mp4")
 	mp4Path := filepath.Join(saveDir, sanitizedVideoName+".mp4")
 
 	ffmpegPath, err := findFFmpeg()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(ffmpegPath, "-i", tsPath, "-c:v", "copy", "-c:a", "copy", "-f", "mp4", "-y", mp4Path)
+	if err := os.MkdirAll(saveDir, 0755); err != nil {
+		return fmt.Errorf("创建保存目录失败: %w", err)
+	}
+	cmd := exec.Command(ffmpegPath, "-i", tsPath, "-c:v", "copy", "-c:a", "copy", "-f", "mp4", "-y", tempMP4Path)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		_ = os.Remove(tempMP4Path)
 		fmt.Printf("FFmpeg转换失败: %v\n输出: %s\n", err, string(output))
 		return fmt.Errorf("ffmpeg conversion failed: %w", err)
+	}
+	if err := moveFileAtomically(tempMP4Path, mp4Path); err != nil {
+		_ = os.Remove(tempMP4Path)
+		return fmt.Errorf("保存 mp4 文件失败: %w", err)
 	}
 
 	// 使用清理后的文件名输出日志
@@ -542,6 +612,9 @@ func M3u8Down(name, playbackUrl, saveDir string, Thread int, tempDir string) err
 	m3u8.SetSaveDirectory(tempDir)
 
 	if !m3u8.DefaultDownload() {
+		if ep, ok := m3u8.(interface{ LastError() error }); ok && ep.LastError() != nil {
+			return fmt.Errorf("下载失败: %w", ep.LastError())
+		}
 		return fmt.Errorf("下载失败")
 	}
 	fmt.Println("下载成功")
@@ -558,8 +631,11 @@ func M3u8Down(name, playbackUrl, saveDir string, Thread int, tempDir string) err
 // liveUuid：直播UUID
 // 返回值中的 publishedAt 为直播发布时间，接口未提供时为零值
 func getLiveRoomPublicInfo(roomId, liveUuid, saveDir string, Thread int, config *Config) (string, time.Time, error) {
-	// 构造URL
-	urlStr := "https://lv.dingtalk.com/getOpenLiveInfo?roomId=" + roomId + "&liveUuid=" + liveUuid
+	// 构造URL（对参数做 URL 编码，避免特殊字符破坏查询串）
+	params := url.Values{}
+	params.Set("roomId", roomId)
+	params.Set("liveUuid", liveUuid)
+	urlStr := "https://lv.dingtalk.com/getOpenLiveInfo?" + params.Encode()
 	urlObj, err := url.Parse(urlStr)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("URL 解析失败: %w", err)
@@ -899,18 +975,17 @@ func main() {
 	fmt.Println(" |       | |  talk | |  |_|  | |  |_|  | |  |_|  | |  |_|  |")
 	fmt.Println(" |_______| |_______| |_______| |_______| |_______| |_______|")
 
-	// 判断系统类型
-	fmt.Printf("当前系统:")
+	// 判断系统类型并显示版本号
+	osName := "Others"
 	switch runtime.GOOS {
 	case "windows":
-		fmt.Println("Windows")
+		osName = "Windows"
 	case "linux":
-		fmt.Println("Linux")
+		osName = "Linux"
 	case "darwin":
-		fmt.Println("macOS")
-	default:
-		fmt.Println("Others")
+		osName = "macOS"
 	}
+	fmt.Printf("当前系统: %s  版本: %s\n", osName, Version)
 
 	// 命令行参数
 	versionFlag := flag.Bool("version", false, "显示版本号")
