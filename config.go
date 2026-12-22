@@ -57,16 +57,25 @@ func DefaultConfig() *Config {
 	}
 }
 
-// LoadConfig 从文件加载配置，如果文件不存在则创建默认配置文件并返回默认配置
-func LoadConfig(path string) (*Config, error) {
-	// 如果未指定路径，使用配置文件夹中的默认配置文件
+// resolveConfigPath 返回实际使用的配置文件路径
+func resolveConfigPath(path string) (string, error) {
 	if path == "" || path == "config.json" {
 		configDir, err := getConfigDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		path = filepath.Join(configDir, "config.json")
+		return filepath.Join(configDir, "config.json"), nil
 	}
+	return path, nil
+}
+
+// LoadConfig 从文件加载配置，如果文件不存在则创建默认配置文件并返回默认配置
+func LoadConfig(path string) (*Config, error) {
+	resolvedPath, err := resolveConfigPath(path)
+	if err != nil {
+		return nil, err
+	}
+	path = resolvedPath
 
 	// 检查文件是否存在
 	if _, err := os.Stat(path); os.IsNotExist(err) {

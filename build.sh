@@ -1,8 +1,9 @@
 #!/bin/bash
+set -euo pipefail
 
 # 项目名称
 PROJECT_NAME="GoDingtalk"
-VERSION="${1:-v2.5.2}"
+VERSION="${1:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
 
 # 创建构建目录
 BUILD_DIR="build"
@@ -12,29 +13,31 @@ mkdir -p ${BUILD_DIR}
 echo "Building ${PROJECT_NAME} ${VERSION}..."
 echo "=================================="
 
+LDFLAGS="-w -s -X main.Version=${VERSION}"
+
 # 编译 Windows AMD64
 echo "Building for Windows AMD64..."
-GOOS=windows GOARCH=amd64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_windows_amd64.exe
+GOOS=windows GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_windows_amd64.exe
 
 # 编译 Windows ARM64
 echo "Building for Windows ARM64..."
-GOOS=windows GOARCH=arm64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_windows_arm64.exe
+GOOS=windows GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_windows_arm64.exe
 
 # 编译 macOS ARM64 (Apple Silicon)
 echo "Building for macOS ARM64 (Apple Silicon)..."
-GOOS=darwin GOARCH=arm64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_darwin_arm64
+GOOS=darwin GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_darwin_arm64
 
 # 编译 macOS AMD64 (Intel)
 echo "Building for macOS AMD64 (Intel)..."
-GOOS=darwin GOARCH=amd64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_darwin_amd64
+GOOS=darwin GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_darwin_amd64
 
 # 编译 Linux AMD64
 echo "Building for Linux AMD64..."
-GOOS=linux GOARCH=amd64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_linux_amd64
+GOOS=linux GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_linux_amd64
 
 # 编译 Linux ARM64
 echo "Building for Linux ARM64..."
-GOOS=linux GOARCH=arm64 go build -ldflags "-w -s" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_linux_arm64
+GOOS=linux GOARCH=arm64 go build -ldflags "${LDFLAGS}" -o ${BUILD_DIR}/${PROJECT_NAME}_${VERSION}_linux_arm64
 
 echo ""
 echo "Build completed successfully!"
