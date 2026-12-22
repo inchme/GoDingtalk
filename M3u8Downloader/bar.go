@@ -3,6 +3,7 @@ package M3u8Downloader
 import (
 	"fmt"
 	"os"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -218,33 +219,31 @@ func (b *__bar) getPercent() float32 {
 
 // Update 执行一次记录
 func (b *__bar) Update(cur int64) {
+	if b.total <= 0 {
+		return
+	}
+	if cur < b.currentPosition {
+		return
+	}
+	if cur > b.total {
+		cur = b.total
+	}
 	b.currentPosition = cur
-	latest := b.getPercent()
-	//如果写成：int(latest-b.percent)会损失很多精度，导致最后进度条无法到达终点
-	var temp = int(latest) - int(b.percent)
-	if b.percent != latest && temp%2 == 0 {
-		b.percent = latest
-		temp = temp >> 1 //(temp/2)
-		var start, n, i int
-		start = b.right
-		for i = 0; i < temp; i++ {
-			n = utf8.EncodeRune(b.bar[b.left:b.left+utf8.UTFMax], b.config.completedIcon)
-			b.left += n
-			b.right += n - 1
-		}
-		b.excursion(start, b.right+n-1)
-	}
-	//将bar的[0:右边界]打印出来，以如下的方式传参，不会发生内存拷贝，仍然是同一地址
-	b.config.printFunc(b.bar[:b.right], b.percent, b.currentPosition, b.total)
-}
+	b.percent = b.getPercent()
 
-// excursion 补充偏移的位置
-func (b *__bar) excursion(start, end int) {
-	for i := start; i < end; i++ {
-		if int(b.bar[i]) < 100 {
-			b.bar[i] = BasicUnCompletedIcon //b.config.unCompletedIcon
-		}
+	const barWidth = 50
+	filled := int(b.currentPosition * barWidth / b.total)
+	if filled > barWidth {
+		filled = barWidth
 	}
+	var buf strings.Builder
+	for i := 0; i < filled; i++ {
+		buf.WriteRune(b.config.completedIcon)
+	}
+	for i := filled; i < barWidth; i++ {
+		buf.WriteByte(BasicUnCompletedIcon)
+	}
+	b.config.printFunc([]byte(buf.String()), b.percent, b.currentPosition, b.total)
 }
 
 // printInLinux 在linux模式下的打印函数

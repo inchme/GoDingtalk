@@ -112,6 +112,8 @@ type m3u8downloader struct {
 	m3u8ParseResult *Result
 	// successChan
 	successChan IntChannel
+	// stopChan signals publishDownloadTask to stop when workers exit early
+	stopChan chan struct{}
 }
 
 // DownloadConfig 下载配置对象
@@ -241,7 +243,10 @@ func (md *m3u8downloader) SetUrl(url string) {
 	md.config.Url = []byte(url)
 	//查找url中的最后一个‘/’,并作为noSuffixUrl的相关参数来构造noSuffixUrl
 	last := reFind(len(md.config.Url)-1, md.config.Url)
-	md.config.noSuffixUrl = make([]byte, last)
+	if last < 0 {
+		md.config.noSuffixUrl = nil
+		return
+	}
 	md.config.noSuffixUrl = md.config.Url[0 : last+1]
 }
 
@@ -296,12 +301,14 @@ func (md *m3u8downloader) showTheBar() {
 
 }
 
-// reFind 倒序查找
+// reFind 倒序查找 '/'，未找到时返回 -1
 func reFind(startIndex int, str []byte) int {
-	var i int
-	for i = startIndex; str[i] != '/'; i-- {
+	for i := startIndex; i >= 0; i-- {
+		if str[i] == '/' {
+			return i
+		}
 	}
-	return i
+	return -1
 }
 
 // printInfo 打印下载信息
@@ -330,7 +337,7 @@ func (md *m3u8downloader) Download() error {
 		md.config.VideoName = getUnixTimeAndToByte()
 	}
 	//将参数归零
-	md.successChan = make(IntChannel, md.config.NumOfThreads)
+	md.stopChan = make(chan struct{})
 	md.config.errCount = 0
 	md.config.completeCount = 0
 	md.exception = NoException
@@ -340,19 +347,37 @@ func (md *m3u8downloader) Download() error {
 	md.waitGroup.Add(md.config.NumOfThreads)
 	md.taskChannel = make(IntChannel, 50)
 	//发布下载任务
-	go md.publishDownloadTask()
+	pubDone := make(chan struct{})
+	go func() {
+		defer close(pubDone)
+		md.publishDownloadTask()
+	}()
+	//显示进度条（仅开启时创建 successChan，避免无消费者阻塞）
+	var barDone chan struct{}
+	if md.config.ifShowBar {
+		md.successChan = make(IntChannel, md.config.NumOfThreads)
+		barDone = make(chan struct{})
+		go func() {
+			defer close(barDone)
+			md.showTheBar()
+		}()
+	} else {
+		md.successChan = nil
+	}
 	//开启下载线程（单一模式：下载为 ts 文件后合并）
 	for i := 0; i < md.config.NumOfThreads; i++ {
 		go md.download(i, md.SaveAsTsFileAndMergeEncryption)
 	}
-	//显示进度条
-	if md.config.ifShowBar {
-		go md.showTheBar()
-	}
 	//阻塞等待
 	md.waitGroup.Wait()
-	// 无论成功失败都关闭 successChan，避免进度条 goroutine 泄漏
-	close(md.successChan)
+	// 通知发布协程退出并等待，避免提前失败导致 goroutine 泄漏
+	close(md.stopChan)
+	<-pubDone
+	// 无论成功失败都关闭 successChan 并等待进度条刷新完毕，避免输出错位或泄漏
+	if md.successChan != nil {
+		close(md.successChan)
+		<-barDone
+	}
 
 	// 仅当错误累计达到致命阈值时判定为失败；
 	// 普通的可重试错误若最终重试成功（errCount 未达阈值）则视为成功。
@@ -439,29 +464,51 @@ func (md *m3u8downloader) SaveAsTsFileAndMergeEncryption(index, threadId int, bo
 	md.buffer[threadId].WriteString(md.config.SaveDirectory)
 	md.buffer[threadId].Write(processNum(index))
 	md.suffixList[index] = md.buffer[threadId].String()
-	movie, err := os.OpenFile(md.suffixList[index], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.ModePerm)
-	if err != nil {
+	defer md.buffer[threadId].Reset()
+
+	recordIOErr := func(err error) {
 		md.config.errMutex.Lock()
 		md.exception = IOException
 		md.lastErr = err
 		md.config.errCount += md.config.NumOfThreads
 		md.config.errMutex.Unlock()
+	}
+
+	movie, err := os.OpenFile(md.suffixList[index], os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.ModePerm)
+	if err != nil {
+		recordIOErr(err)
 		return
 	}
-	movie.Write(body)
-	movie.Close()
-	md.buffer[threadId].Reset()
+	if _, err := movie.Write(body); err != nil {
+		_ = movie.Close()
+		recordIOErr(err)
+		return
+	}
+	if err := movie.Close(); err != nil {
+		recordIOErr(err)
+		return
+	}
+
 	count := atomic.AddInt64(&md.config.completeCount, 1)
-	md.successChan <- int(count)
-	body = nil
+	if md.successChan != nil {
+		md.successChan <- int(count)
+	}
 }
 
 // publishDownloadTask 发布下载任务
 func (md *m3u8downloader) publishDownloadTask() {
+	defer close(md.taskChannel)
 	for i := 0; i < md.config.TotalNum; i++ {
-		md.taskChannel <- i
+		if md.stopChan == nil {
+			md.taskChannel <- i
+			continue
+		}
+		select {
+		case md.taskChannel <- i:
+		case <-md.stopChan:
+			return
+		}
 	}
-	close(md.taskChannel)
 }
 
 // MergeFileInDir 将目标目录下的ts文件全部合并

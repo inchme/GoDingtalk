@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +36,58 @@ func cleanDroppedPath(raw string) string {
 	return normalizePathForRuntime(s)
 }
 
+// splitDroppedTokens splits a line containing one or more dragged file paths
+// or URLs without treating Windows backslashes as escape characters.
+func splitDroppedTokens(raw string) []string {
+	s := strings.TrimSpace(stripBOM(raw))
+	if s == "" {
+		return nil
+	}
+	// Preserve manually typed unquoted paths containing spaces if they exist.
+	candidate := cleanDroppedPath(s)
+	if candidate != "" {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return []string{s}
+		}
+	}
+
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if cur.Len() > 0 {
+			tok := cur.String()
+			cur.Reset()
+			if tok != "&" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			cur.WriteByte(ch)
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	flush()
+	return tokens
+}
+
 func extractURLsFromLine(line string) []string {
 	matches := urlExtractRegex.FindAllString(stripBOM(line), -1)
 	if len(matches) == 0 {
@@ -46,6 +101,24 @@ func extractURLsFromLine(line string) []string {
 		}
 	}
 	return urls
+}
+
+func dedupeURLs(urls []string) ([]string, int) {
+	if len(urls) == 0 {
+		return nil, 0
+	}
+	seen := make(map[string]struct{}, len(urls))
+	unique := make([]string, 0, len(urls))
+	dupCount := 0
+	for _, u := range urls {
+		if _, ok := seen[u]; ok {
+			dupCount++
+			continue
+		}
+		seen[u] = struct{}{}
+		unique = append(unique, u)
+	}
+	return unique, dupCount
 }
 
 func readURLsFromFile(filePath string) ([]string, error) {
@@ -90,6 +163,38 @@ func resolveInputToken(raw string) (urls []string, sourceFile string, err error)
 	return nil, "", fmt.Errorf("未识别的输入（不是有效的回放链接或存在的本地文件）: %s", strings.TrimSpace(raw))
 }
 
+func resolveInputLine(raw string) (urls []string, sourceFiles []string, err error) {
+	tokens := splitDroppedTokens(raw)
+	if len(tokens) > 1 {
+		var combinedURLs []string
+		var combinedFiles []string
+		allValid := true
+		for _, tok := range tokens {
+			tokURLs, src, tokErr := resolveInputToken(tok)
+			if tokErr != nil {
+				allValid = false
+				break
+			}
+			if src != "" {
+				combinedFiles = append(combinedFiles, src)
+			}
+			combinedURLs = append(combinedURLs, tokURLs...)
+		}
+		if allValid {
+			return combinedURLs, combinedFiles, nil
+		}
+	}
+
+	tokURLs, src, tokErr := resolveInputToken(raw)
+	if tokErr != nil {
+		return nil, nil, tokErr
+	}
+	if src != "" {
+		return tokURLs, []string{src}, nil
+	}
+	return tokURLs, nil, nil
+}
+
 func resolveBatchArgs(args []string) ([]string, error) {
 	var allURLs []string
 	for _, arg := range args {
@@ -102,7 +207,8 @@ func resolveBatchArgs(args []string) ([]string, error) {
 		}
 		allURLs = append(allURLs, urls...)
 	}
-	return allURLs, nil
+	unique, _ := dedupeURLs(allURLs)
+	return unique, nil
 }
 
 func displayAbsPath(path string) string {
@@ -121,6 +227,31 @@ func resolveInteractiveSaveDir(saveDir string, ownConsole bool, exePathFn func()
 	return filepath.Clean(saveDir) + string(filepath.Separator)
 }
 
+func openDirectory(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建保存目录失败: %w", err)
+	}
+	abs := displayAbsPath(dir)
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("explorer", abs)
+	case "darwin":
+		cmd = exec.Command("open", abs)
+	default:
+		cmd = exec.Command("xdg-open", abs)
+	}
+	return cmd.Start()
+}
+
+func isAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "重新登录") || strings.Contains(msg, "-login") || strings.Contains(msg, "LV_PC_SESSION")
+}
+
 func waitForExit(in io.Reader, out io.Writer) {
 	fmt.Fprint(out, "\n按回车键退出...")
 	_, _ = bufio.NewReader(in).ReadString('\n')
@@ -137,16 +268,21 @@ type InteractiveSession struct {
 	thread         int
 	videoListFile  string
 	fileExt        string
+	ownConsole     bool
+	interactive    bool
+	totalProcessed int
+	scanner        *bufio.Scanner
 	lastFailedURLs []string
 	videoListReady bool
 
 	checkCookies   func(string) bool
 	loginFunc      func(*Config) error
 	findFFmpegFunc func() (string, error)
+	openDirFunc    func(string) error
 	processURLFunc func(urlStr, saveDir string, thread int, config *Config, videoListFile, fileExt string, processedCount int) (string, time.Time, error)
 }
 
-func newInteractiveSession(in io.Reader, out io.Writer, config *Config, configPath, saveDir string, thread int, videoListFile, fileExt string) *InteractiveSession {
+func newInteractiveSession(in io.Reader, out io.Writer, config *Config, configPath, saveDir string, thread int, videoListFile, fileExt string, ownConsole bool) *InteractiveSession {
 	return &InteractiveSession{
 		in:             in,
 		out:            out,
@@ -156,11 +292,21 @@ func newInteractiveSession(in io.Reader, out io.Writer, config *Config, configPa
 		thread:         thread,
 		videoListFile:  videoListFile,
 		fileExt:        fileExt,
+		ownConsole:     ownConsole,
 		checkCookies:   checkCookiesValid,
 		loginFunc:      startChrome,
 		findFFmpegFunc: findFFmpeg,
+		openDirFunc:    openDirectory,
 		processURLFunc: processURL,
 	}
+}
+
+func (s *InteractiveSession) ensureScanner() *bufio.Scanner {
+	if s.scanner == nil {
+		s.scanner = bufio.NewScanner(s.in)
+		s.scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	}
+	return s.scanner
 }
 
 func (s *InteractiveSession) printStatus() {
@@ -183,11 +329,12 @@ func (s *InteractiveSession) printStatus() {
 func (s *InteractiveSession) printHelp() {
 	fmt.Fprintln(s.out, "使用说明:")
 	fmt.Fprintln(s.out, "  • 单条下载: 粘贴 1 条回放链接，回车后再按一次空回车开始下载")
-	fmt.Fprintln(s.out, "  • 批量下载: 每行粘贴 1 条链接，全部粘贴完后按一次空回车开始下载")
-	fmt.Fprintln(s.out, "  • 文件批量: 直接把 urls.txt 拖入此窗口（或拖到程序图标上）")
+	fmt.Fprintln(s.out, "  • 批量下载: 每行粘贴 1 条链接，全部粘贴完后按一次空回车开始下载（自动去重并跳过已下载的同名 mp4）")
+	fmt.Fprintln(s.out, "  • 文件批量: 直接把一个或多个 urls.txt 拖入此窗口（或拖到程序图标上）")
 	fmt.Fprintln(s.out, "常用命令:")
 	fmt.Fprintln(s.out, "  login         重新打开浏览器登录钉钉并更新 Cookies")
 	fmt.Fprintln(s.out, "  retry         重试上一批失败的链接")
+	fmt.Fprintln(s.out, "  open          在文件管理器中打开当前保存目录")
 	fmt.Fprintln(s.out, "  dir [路径]    查看或修改视频保存目录（可直接拖入文件夹）")
 	fmt.Fprintln(s.out, "  thread [数量] 查看或修改下载线程数 (1-100)")
 	fmt.Fprintln(s.out, "  status        查看当前环境与配置状态")
@@ -197,9 +344,12 @@ func (s *InteractiveSession) printHelp() {
 }
 
 func (s *InteractiveSession) downloadBatch(urls []string) (int, []string) {
-	queue := append([]string(nil), urls...)
+	queue, dupCount := dedupeURLs(urls)
 	if len(queue) == 0 {
 		return 0, nil
+	}
+	if dupCount > 0 {
+		fmt.Fprintf(s.out, "\n已自动去重 %d 条重复链接\n", dupCount)
 	}
 
 	if !s.checkCookies(s.config.CookiesFile) {
@@ -228,19 +378,44 @@ func (s *InteractiveSession) downloadBatch(urls []string) (int, []string) {
 	}
 
 	succeeded := 0
+	skipped := 0
 	var failedURLs []string
 	var failedReasons []string
 	needRelogin := false
+	reloggedInBatch := false
 
-	for i, urlStr := range queue {
+	for i := 0; i < len(queue); i++ {
+		urlStr := queue[i]
+		s.totalProcessed++
 		fmt.Fprintf(s.out, "\n[%d/%d] 处理 URL: %s\n", i+1, len(queue), urlStr)
-		_, _, err := s.processURLFunc(urlStr, s.saveDir, s.thread, s.config, s.videoListFile, s.fileExt, i+1)
+		_, _, err := s.processURLFunc(urlStr, s.saveDir, s.thread, s.config, s.videoListFile, s.fileExt, s.totalProcessed)
+		if errors.Is(err, errVideoAlreadyExists) {
+			skipped++
+			continue
+		}
 		if err != nil {
+			if isAuthError(err) && s.interactive && !reloggedInBatch {
+				reloggedInBatch = true
+				fmt.Fprint(s.out, "检测到登录可能已过期，是否立即重新登录并继续当前及剩余链接？(Y/n) > ")
+				scanner := s.ensureScanner()
+				if scanner.Scan() {
+					answer := strings.ToLower(strings.TrimSpace(scanner.Text()))
+					if answer == "" || answer == "y" || answer == "yes" {
+						if loginErr := s.loginFunc(s.config); loginErr == nil {
+							fmt.Fprintln(s.out, "重新登录成功，正在重试当前链接...")
+							s.totalProcessed--
+							i--
+							continue
+						} else {
+							fmt.Fprintf(s.out, "错误: 重新登录失败: %v\n", loginErr)
+						}
+					}
+				}
+			}
 			fmt.Fprintf(s.out, "失败: %v\n", err)
 			failedURLs = append(failedURLs, urlStr)
 			failedReasons = append(failedReasons, err.Error())
-			errText := err.Error()
-			if strings.Contains(errText, "重新登录") || strings.Contains(errText, "-login") {
+			if isAuthError(err) {
 				needRelogin = true
 			}
 		} else {
@@ -251,7 +426,11 @@ func (s *InteractiveSession) downloadBatch(urls []string) (int, []string) {
 	s.lastFailedURLs = failedURLs
 
 	fmt.Fprintln(s.out, "\n==================== 下载汇总 ====================")
-	fmt.Fprintf(s.out, "成功: %d / %d  失败: %d\n", succeeded, len(queue), len(failedURLs))
+	if skipped > 0 {
+		fmt.Fprintf(s.out, "成功: %d / %d  跳过: %d  失败: %d\n", succeeded, len(queue), skipped, len(failedURLs))
+	} else {
+		fmt.Fprintf(s.out, "成功: %d / %d  失败: %d\n", succeeded, len(queue), len(failedURLs))
+	}
 	fmt.Fprintf(s.out, "保存目录: %s\n", displayAbsPath(s.saveDir))
 	if len(failedURLs) > 0 {
 		fmt.Fprintln(s.out, "失败链接:")
@@ -292,7 +471,11 @@ func (s *InteractiveSession) updateSaveDir(raw string, scanner *bufio.Scanner) {
 		fmt.Fprintln(s.out, "已取消修改保存目录。")
 		return
 	}
-	normalized := filepath.Clean(cleaned) + string(filepath.Separator)
+	normalized := resolveInteractiveSaveDir(cleaned, s.ownConsole, executablePath)
+	if info, err := os.Stat(strings.TrimSuffix(normalized, string(filepath.Separator))); err == nil && !info.IsDir() {
+		fmt.Fprintf(s.out, "错误: 路径 %s 是一个文件，请输入文件夹路径。\n", displayAbsPath(cleaned))
+		return
+	}
 	s.saveDir = normalized
 	s.config.SaveDirectory = normalized
 	s.saveConfigQuietly()
@@ -323,13 +506,34 @@ func (s *InteractiveSession) updateThread(raw string, scanner *bufio.Scanner) {
 	fmt.Fprintf(s.out, "下载线程数已更新为: %d\n", s.thread)
 }
 
+func appendUniquePending(pending, incoming []string) ([]string, int, int) {
+	seen := make(map[string]struct{}, len(pending)+len(incoming))
+	for _, u := range pending {
+		seen[u] = struct{}{}
+	}
+	added := 0
+	dups := 0
+	for _, u := range incoming {
+		if _, ok := seen[u]; ok {
+			dups++
+			continue
+		}
+		seen[u] = struct{}{}
+		pending = append(pending, u)
+		added++
+	}
+	return pending, added, dups
+}
+
 func (s *InteractiveSession) Run() {
+	s.interactive = true
+	defer func() { s.interactive = false }()
+
 	fmt.Fprintln(s.out, "\n交互式下载模式（支持单条/多条链接批量下载、拖入 txt 文件）")
 	s.printStatus()
 	s.printHelp()
 
-	scanner := bufio.NewScanner(s.in)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner := s.ensureScanner()
 
 	var pending []string
 	for {
@@ -375,6 +579,13 @@ func (s *InteractiveSession) Run() {
 			case lower == "status":
 				s.printStatus()
 				continue
+			case lower == "open":
+				if err := s.openDirFunc(s.saveDir); err != nil {
+					fmt.Fprintf(s.out, "错误: 打开保存目录失败: %v\n", err)
+				} else {
+					fmt.Fprintf(s.out, "已打开保存目录: %s\n", displayAbsPath(s.saveDir))
+				}
+				continue
 			case lower == "login":
 				if err := s.loginFunc(s.config); err != nil {
 					fmt.Fprintf(s.out, "错误: 获取 Cookies 失败: %v\n", err)
@@ -406,21 +617,28 @@ func (s *InteractiveSession) Run() {
 			}
 		}
 
-		urls, sourceFile, err := resolveInputToken(trimmed)
+		urls, sourceFiles, err := resolveInputLine(trimmed)
 		if err != nil {
 			fmt.Fprintf(s.out, "提示: %v\n", err)
 			continue
 		}
-		if sourceFile != "" {
-			if len(urls) == 0 {
-				fmt.Fprintf(s.out, "警告: 文件 %s 中未找到有效链接。\n", sourceFile)
-				continue
-			}
-			pending = append(pending, urls...)
-			fmt.Fprintf(s.out, "已从 %s 读取 %d 条链接（当前共 %d 条，按回车开始下载）\n", sourceFile, len(urls), len(pending))
-		} else {
-			pending = append(pending, urls...)
-			fmt.Fprintf(s.out, "已添加 %d 条链接（当前共 %d 条，可继续粘贴或直接按回车开始下载）\n", len(urls), len(pending))
+		if len(sourceFiles) > 0 && len(urls) == 0 {
+			fmt.Fprintf(s.out, "警告: 文件 %s 中未找到有效链接。\n", strings.Join(sourceFiles, ", "))
+			continue
+		}
+		var added, dups int
+		pending, added, dups = appendUniquePending(pending, urls)
+		dupNote := ""
+		if dups > 0 {
+			dupNote = fmt.Sprintf("，已自动去重 %d 条", dups)
+		}
+		switch len(sourceFiles) {
+		case 0:
+			fmt.Fprintf(s.out, "已添加 %d 条链接（当前共 %d 条%s，可继续粘贴或直接按回车开始下载）\n", added, len(pending), dupNote)
+		case 1:
+			fmt.Fprintf(s.out, "已从 %s 读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", sourceFiles[0], added, len(pending), dupNote)
+		default:
+			fmt.Fprintf(s.out, "已从 %d 个文件读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", len(sourceFiles), added, len(pending), dupNote)
 		}
 	}
 

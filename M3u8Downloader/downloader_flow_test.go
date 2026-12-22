@@ -262,3 +262,95 @@ func TestDownloadConcurrentFailureNoPanic(t *testing.T) {
 		t.Fatal("Download() error = nil, want non-nil when all segments fail")
 	}
 }
+
+func TestDownloadNoBarManySegmentsNoDeadlock(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/playlist.m3u8":
+			_, _ = fmt.Fprint(w, "#EXTM3U\n")
+			for i := 0; i < 30; i++ {
+				_, _ = fmt.Fprintf(w, "seg%d.ts\n", i)
+			}
+		default:
+			_, _ = w.Write([]byte("X"))
+		}
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	md := NewDownloader().(*m3u8downloader)
+	md.SetUrl(server.URL + "/playlist.m3u8")
+	md.SetMovieName("nobar")
+	md.SetSaveDirectory(tmpDir)
+	md.SetNumOfThread(2)
+	md.SetIfShowTheBar(false)
+
+	if err := md.Download(); err != nil {
+		t.Fatalf("Download() error = %v", err)
+	}
+	if err := md.MergeFile(); err != nil {
+		t.Fatalf("MergeFile() error = %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(tmpDir, "nobar.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 30 {
+		t.Fatalf("merged length = %d, want 30", len(data))
+	}
+}
+
+func TestDownloadEarlyFailureManySegmentsNoLeak(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/playlist.m3u8" {
+			_, _ = fmt.Fprint(w, "#EXTM3U\n")
+			for i := 0; i < 80; i++ {
+				_, _ = fmt.Fprintf(w, "seg%d.ts\n", i)
+			}
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	md := NewDownloader().(*m3u8downloader)
+	md.SetUrl(server.URL + "/playlist.m3u8")
+	md.SetMovieName("fail80")
+	md.SetSaveDirectory(tmpDir)
+	md.SetNumOfThread(4)
+	md.SetIfShowTheBar(true)
+
+	if err := md.Download(); err == nil {
+		t.Fatal("Download() error = nil, want non-nil")
+	}
+}
+
+func TestReFindNoSlash(t *testing.T) {
+	if got := reFind(len("no-slash")-1, []byte("no-slash")); got != -1 {
+		t.Fatalf("reFind(no-slash) = %d, want -1", got)
+	}
+	md := NewDownloader().(*m3u8downloader)
+	md.SetUrl("no-slash")
+	if md.config.noSuffixUrl != nil {
+		t.Fatalf("noSuffixUrl = %q, want nil", md.config.noSuffixUrl)
+	}
+}
+
+func TestBarMonotonicAndReaches100(t *testing.T) {
+	bar := NewBar(10).(*__bar)
+	var seen []float32
+	bar.Setting().printFunc = func(_ []byte, percent float32, _, _ int64) {
+		seen = append(seen, percent)
+	}
+	bar.Update(5)
+	bar.Update(3) // out-of-order lower value should be ignored
+	bar.Update(10)
+	if len(seen) != 2 {
+		t.Fatalf("updates emitted = %d (%v), want 2", len(seen), seen)
+	}
+	if seen[0] != 50 || seen[1] != 100 {
+		t.Fatalf("percents = %v, want [50 100]", seen)
+	}
+}
+

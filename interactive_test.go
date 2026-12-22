@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"GoDingtalk/M3u8Downloader"
 )
 
 type fakeFileInfo struct {
@@ -37,6 +40,65 @@ func TestCleanDroppedPath(t *testing.T) {
 				t.Fatalf("cleanDroppedPath(%q) = %q, want %q", tt.raw, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSplitDroppedTokensAndMultiFileLine(t *testing.T) {
+	tmpDir := t.TempDir()
+	file1 := filepath.Join(tmpDir, "list one.txt")
+	file2 := filepath.Join(tmpDir, "list two.txt")
+	if err := os.WriteFile(file1, []byte("https://example.com/?roomId=1&liveUuid=a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file2, []byte("https://example.com/?roomId=2&liveUuid=b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	line := `"` + file1 + `" "` + file2 + `"`
+	tokens := splitDroppedTokens(line)
+	if len(tokens) != 2 {
+		t.Fatalf("splitDroppedTokens(%q) = %#v, want 2 tokens", line, tokens)
+	}
+
+	urls, files, err := resolveInputLine(line)
+	if err != nil {
+		t.Fatalf("resolveInputLine() error = %v", err)
+	}
+	if len(files) != 2 || len(urls) != 2 {
+		t.Fatalf("resolveInputLine() = (%v, %v), want 2 files and 2 urls", urls, files)
+	}
+
+	// Unquoted single existing file path containing spaces must remain intact.
+	unquotedTokens := splitDroppedTokens(file1)
+	if !reflect.DeepEqual(unquotedTokens, []string{file1}) {
+		t.Fatalf("splitDroppedTokens(unquoted) = %#v, want [%q]", unquotedTokens, file1)
+	}
+
+	// Windows backslashes must not be treated as escapes.
+	winLine := `& 'C:\Users\demo\my list.txt' 'C:\Users\demo\second.txt'`
+	winTokens := splitDroppedTokens(winLine)
+	wantWin := []string{`'C:\Users\demo\my list.txt'`, `'C:\Users\demo\second.txt'`}
+	if !reflect.DeepEqual(winTokens, wantWin) {
+		t.Fatalf("splitDroppedTokens(win) = %#v, want %#v", winTokens, wantWin)
+	}
+}
+
+func TestDedupeURLs(t *testing.T) {
+	in := []string{
+		"https://example.com/?roomId=1&liveUuid=a",
+		"https://example.com/?roomId=2&liveUuid=b",
+		"https://example.com/?roomId=1&liveUuid=a",
+		"https://example.com/?roomId=3&liveUuid=c",
+		"https://example.com/?roomId=2&liveUuid=b",
+	}
+	got, dups := dedupeURLs(in)
+	want := []string{
+		"https://example.com/?roomId=1&liveUuid=a",
+		"https://example.com/?roomId=2&liveUuid=b",
+		"https://example.com/?roomId=3&liveUuid=c",
+	}
+	if dups != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("dedupeURLs() = (%v, %d), want (%v, 2)", got, dups, want)
 	}
 }
 
@@ -115,7 +177,7 @@ func TestResolveInputTokenAndBatchArgs(t *testing.T) {
 	if err := os.WriteFile(file1, []byte("https://example.com/?roomId=1&liveUuid=a\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file2, []byte("# comment\nhttps://example.com/?roomId=2&liveUuid=b\n"), 0644); err != nil {
+	if err := os.WriteFile(file2, []byte("# comment\nhttps://example.com/?roomId=2&liveUuid=b\nhttps://example.com/?roomId=1&liveUuid=a\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(emptyFile, []byte("# only comment\n\n"), 0644); err != nil {
@@ -161,10 +223,11 @@ func newTestSession(input string, tmpDir string) (*InteractiveSession, *bytes.Bu
 		HTTPTimeout:   30,
 	}
 	var out bytes.Buffer
-	s := newInteractiveSession(strings.NewReader(input), &out, cfg, cfgPath, cfg.SaveDirectory, cfg.ThreadCount, "", "")
+	s := newInteractiveSession(strings.NewReader(input), &out, cfg, cfgPath, cfg.SaveDirectory, cfg.ThreadCount, "", "", false)
 	s.checkCookies = func(string) bool { return true }
 	s.loginFunc = func(*Config) error { return nil }
 	s.findFFmpegFunc = func() (string, error) { return "/usr/bin/ffmpeg", nil }
+	s.openDirFunc = func(string) error { return nil }
 	return s, &out, cfgPath
 }
 
@@ -235,7 +298,8 @@ func TestInteractiveSessionRun(t *testing.T) {
 		tmpDir := t.TempDir()
 		u1 := "https://example.com/?roomId=1&liveUuid=a"
 		u2 := "https://example.com/?roomId=2&liveUuid=b"
-		input := u1 + "\n" + u2 + "\n\nlogin\nretry\nq\n"
+		// Answer "n" to the mid-batch re-login prompt to exercise manual login + retry.
+		input := u1 + "\n" + u2 + "\n\nn\nlogin\nretry\nq\n"
 		s, out, _ := newTestSession(input, tmpDir)
 
 		attempts := map[string]int{}
@@ -266,6 +330,108 @@ func TestInteractiveSessionRun(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "先输入 login 重新登录") {
 			t.Fatalf("expected relogin hint, got: %s", out.String())
+		}
+	})
+
+	t.Run("mid-batch auth failure auto-relogin continues seamlessly", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		u1 := "https://example.com/?roomId=1&liveUuid=a"
+		u2 := "https://example.com/?roomId=2&liveUuid=b"
+		// Blank line accepts default Y for mid-batch re-login prompt.
+		input := u1 + "\n" + u2 + "\n\n\nq\n"
+		s, out, _ := newTestSession(input, tmpDir)
+
+		loggedIn := false
+		loginCalls := 0
+		s.loginFunc = func(*Config) error {
+			loginCalls++
+			loggedIn = true
+			return nil
+		}
+		var succeeded []string
+		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
+			if !loggedIn {
+				return "", time.Time{}, errors.New("登录可能已过期，请使用 -login 参数重新登录")
+			}
+			succeeded = append(succeeded, urlStr)
+			return "ok", time.Time{}, nil
+		}
+
+		s.Run()
+
+		if loginCalls != 1 {
+			t.Fatalf("loginCalls = %d, want 1", loginCalls)
+		}
+		if !reflect.DeepEqual(succeeded, []string{u1, u2}) {
+			t.Fatalf("succeeded = %v, want [%s %s]", succeeded, u1, u2)
+		}
+		if !strings.Contains(out.String(), "成功: 2 / 2  失败: 0") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("skip existing mp4 video", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\nq\n", tmpDir)
+		s.processURLFunc = func(string, string, int, *Config, string, string, int) (string, time.Time, error) {
+			return "existing", time.Time{}, errVideoAlreadyExists
+		}
+
+		s.Run()
+
+		if !strings.Contains(out.String(), "成功: 0 / 1  跳过: 1  失败: 0") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("open command, dir rejects existing file, dedupe, and continuous processedCount", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		existingFile := filepath.Join(tmpDir, "not-a-dir.txt")
+		if err := os.WriteFile(existingFile, []byte("hi"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		u1 := "https://example.com/?roomId=1&liveUuid=a"
+		u2 := "https://example.com/?roomId=2&liveUuid=b"
+		input := strings.Join([]string{
+			"open",
+			`dir "` + existingFile + `"`,
+			u1,
+			u1, // duplicate should be dropped
+			"",
+			u2,
+			"",
+			"q",
+		}, "\n") + "\n"
+		s, out, _ := newTestSession(input, tmpDir)
+		opened := ""
+		s.openDirFunc = func(dir string) error {
+			opened = dir
+			return nil
+		}
+		var counts []int
+		var seen []string
+		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, count int) (string, time.Time, error) {
+			seen = append(seen, urlStr)
+			counts = append(counts, count)
+			return "ok", time.Time{}, nil
+		}
+
+		s.Run()
+
+		if opened != s.saveDir {
+			t.Fatalf("opened = %q, want %q", opened, s.saveDir)
+		}
+		if !strings.Contains(out.String(), "是一个文件") {
+			t.Fatalf("expected file rejection message, got: %s", out.String())
+		}
+		if !strings.Contains(out.String(), "已自动去重 1 条") {
+			t.Fatalf("expected dedupe message, got: %s", out.String())
+		}
+		if !reflect.DeepEqual(seen, []string{u1, u2}) {
+			t.Fatalf("seen = %v, want [%s %s]", seen, u1, u2)
+		}
+		if !reflect.DeepEqual(counts, []int{1, 2}) {
+			t.Fatalf("processedCounts = %v, want [1 2]", counts)
 		}
 	})
 
@@ -381,6 +547,72 @@ func TestInteractiveSessionRun(t *testing.T) {
 			t.Fatalf("saved config = %+v, want thread=16 dir=%q", saved, wantDir)
 		}
 	})
+}
+
+func TestGetLiveRoomPublicInfoSkipsExistingMP4(t *testing.T) {
+	originalHTTPClient := httpClient
+	originalNewDownloader := newDownloader
+	originalFFmpeg := ffmpegFunc
+	originalOverwrite := overwriteExisting
+	t.Cleanup(func() {
+		httpClient = originalHTTPClient
+		newDownloader = originalNewDownloader
+		ffmpegFunc = originalFFmpeg
+		overwriteExisting = originalOverwrite
+	})
+
+	tmpDir := t.TempDir()
+	cookiesFile := writeCookiesFile(t, tmpDir)
+	config := &Config{CookiesFile: cookiesFile}
+	httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonHTTPResponse(`{"openLiveDetailModel":{"title":"demo:title","playbackUrl":"https://example.com/media.m3u8"}}`), nil
+	})}
+
+	existingMP4 := filepath.Join(tmpDir, "demo_title.mp4")
+	if err := os.WriteFile(existingMP4, []byte("already-downloaded"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	downloadCalled := false
+	newDownloader = func() M3u8Downloader.M3u8Downloader {
+		downloadCalled = true
+		return &fakeDownloader{defaultDownload: true}
+	}
+	ffmpegCalled := false
+	ffmpegFunc = func(ts, tempDir, saveDir string) error {
+		ffmpegCalled = true
+		return nil
+	}
+
+	overwriteExisting = false
+	_, _, err := getLiveRoomPublicInfo("room", "uuid", tmpDir, 2, config)
+	if !errors.Is(err, errVideoAlreadyExists) {
+		t.Fatalf("err = %v, want errVideoAlreadyExists", err)
+	}
+	if downloadCalled || ffmpegCalled {
+		t.Fatalf("expected skip without download/ffmpeg, got download=%v ffmpeg=%v", downloadCalled, ffmpegCalled)
+	}
+
+	overwriteExisting = true
+	_, _, err = getLiveRoomPublicInfo("room", "uuid", tmpDir, 2, config)
+	if err != nil {
+		t.Fatalf("overwrite getLiveRoomPublicInfo() error = %v", err)
+	}
+	if !downloadCalled || !ffmpegCalled {
+		t.Fatalf("expected overwrite to invoke download/ffmpeg, got download=%v ffmpeg=%v", downloadCalled, ffmpegCalled)
+	}
+}
+
+func TestActiveTempDirCleanup(t *testing.T) {
+	dir, err := generateUniqueTempDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerActiveTempDir(dir)
+	cleanupAllActiveTempDirs()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected temp dir %q to be removed by cleanupAllActiveTempDirs", dir)
+	}
 }
 
 func TestFindFallbackBrowserPath(t *testing.T) {
