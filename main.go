@@ -270,6 +270,9 @@ func checkFFmpegAvailable() error {
 
 // generateUniqueTempDir 生成唯一的临时目录名称
 func generateUniqueTempDir(saveDir string) (string, error) {
+	if err := os.MkdirAll(saveDir, 0755); err != nil {
+		return "", fmt.Errorf("创建保存目录失败: %w", err)
+	}
 	pattern := fmt.Sprintf(".videoTemp%s_*", time.Now().Format("20060102"))
 	tempDir, err := os.MkdirTemp(saveDir, pattern)
 	if err != nil {
@@ -284,6 +287,63 @@ func cleanupTempDir(tempDir string) {
 		return
 	}
 	fmt.Println("临时文件夹清理完成")
+}
+
+// findFallbackBrowserPath returns the Microsoft Edge path on Windows when
+// Chrome/Chromium is not found, so users don't need to install Chrome separately.
+func findFallbackBrowserPath(goos string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error), getenv func(string) string) string {
+	if goos != "windows" {
+		return ""
+	}
+	exists := func(path string) bool {
+		if path == "" {
+			return false
+		}
+		info, err := stat(path)
+		return err == nil && !info.IsDir()
+	}
+
+	for _, name := range []string{"chrome", "chrome.exe"} {
+		if _, err := lookPath(name); err == nil {
+			return ""
+		}
+	}
+	chromeCandidates := []string{
+		`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
+		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+	}
+	if userProfile := getenv("USERPROFILE"); userProfile != "" {
+		chromeCandidates = append(chromeCandidates,
+			filepath.Join(userProfile, "AppData", "Local", "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(userProfile, "AppData", "Local", "Chromium", "Application", "chrome.exe"),
+		)
+	}
+	for _, p := range chromeCandidates {
+		if exists(p) {
+			return ""
+		}
+	}
+
+	for _, name := range []string{"msedge", "msedge.exe"} {
+		if path, err := lookPath(name); err == nil {
+			return path
+		}
+	}
+	edgeCandidates := []string{
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+	}
+	if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+		edgeCandidates = append(edgeCandidates,
+			filepath.Join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe"),
+		)
+	}
+	for _, p := range edgeCandidates {
+		if exists(p) {
+			return p
+		}
+	}
+	return ""
 }
 
 // startChrome 函数启动Chrome浏览器，访问钉钉登录页面，获取并保存Cookies到本地文件。
@@ -312,6 +372,9 @@ func startChrome(config *Config) error {
 		}
 		opts = append(opts, chromedp.ExecPath(normalizedPath))
 		fmt.Printf("使用指定的Chrome路径: %s\n", normalizedPath)
+	} else if edgePath := findFallbackBrowserPath(runtime.GOOS, exec.LookPath, os.Stat, os.Getenv); edgePath != "" {
+		opts = append(opts, chromedp.ExecPath(edgePath))
+		fmt.Printf("未检测到 Chrome，自动使用 Microsoft Edge: %s\n", edgePath)
 	} else {
 		fmt.Println("使用系统自动查找的Chrome")
 	}
@@ -732,6 +795,16 @@ func checkCookiesValid(cookiesFile string) bool {
 
 // main 函数是程序的入口点
 func main() {
+	initConsole()
+	ownConsole := isOwnConsole()
+	exitWithError := func(format string, args ...any) {
+		fmt.Printf(format+"\n", args...)
+		if ownConsole {
+			waitForExit(os.Stdin, os.Stdout)
+		}
+		os.Exit(1)
+	}
+
 	fmt.Println("  _______   _______   _______   _______   _______   _______ ")
 	fmt.Println(" |       | |       | |   _   | |   _   | |   _   | |   _   |")
 	fmt.Println(" |   Go  | |  Ding | |  | |  | |  | |  | |  | |  | |  | |  |")
@@ -772,6 +845,8 @@ func main() {
 		fmt.Printf("GoDingtalk %s\n", Version)
 		os.Exit(0)
 	}
+
+	resolvedConfigPath, _ := resolveConfigPath(*configFile)
 
 	// 加载配置文件
 	config, err := LoadConfig(*configFile)
@@ -817,16 +892,36 @@ func main() {
 	initHTTPClient(config.HTTPTimeout)
 	M3u8Downloader.SetHTTPClient(httpClient)
 
-	// 参数验证
-	if *urlFlag == "" && *urlFile == "" && !*loginFlag {
-		fmt.Println("错误: 未提供 URL 或 URL 文件路径")
-		flag.Usage()
-		os.Exit(1)
+	if *Thread <= 0 || *Thread > 100 {
+		exitWithError("错误: 线程数必须在 1-100 之间")
 	}
 
-	if *Thread <= 0 || *Thread > 100 {
-		fmt.Println("错误: 线程数必须在 1-100 之间")
-		os.Exit(1)
+	// 无显式任务参数时：无位置参数进入交互式模式，有位置参数按拖入文件/链接批量下载
+	if *urlFlag == "" && *urlFile == "" && !*loginFlag {
+		*saveDir = resolveInteractiveSaveDir(*saveDir, ownConsole, executablePath)
+		var fileExt string
+		if *videoListFile != "" {
+			fileExt = strings.ToLower(filepath.Ext(*videoListFile))
+		}
+		session := newInteractiveSession(os.Stdin, os.Stdout, config, resolvedConfigPath, *saveDir, *Thread, *videoListFile, fileExt)
+		args := flag.Args()
+		if len(args) == 0 {
+			session.Run()
+			return
+		}
+
+		urls, err := resolveBatchArgs(args)
+		if err != nil {
+			exitWithError("错误: %v", err)
+		}
+		_, failed := session.downloadBatch(urls)
+		if ownConsole {
+			waitForExit(os.Stdin, os.Stdout)
+		}
+		if len(failed) > 0 {
+			os.Exit(1)
+		}
+		return
 	}
 
 	// 规范化保存目录路径
@@ -840,8 +935,7 @@ func main() {
 			fmt.Println("Cookies无效或不存在，需要重新登录...")
 		}
 		if err := startChrome(config); err != nil {
-			fmt.Printf("错误: 获取Cookies失败: %v\n", err)
-			os.Exit(1)
+			exitWithError("错误: 获取Cookies失败: %v", err)
 		}
 	} else {
 		fmt.Println("使用现有Cookies...")
@@ -850,13 +944,15 @@ func main() {
 	// 仅登录模式：只登录不下载
 	if *urlFlag == "" && *urlFile == "" {
 		fmt.Println("\n登录完成！")
+		if ownConsole {
+			waitForExit(os.Stdin, os.Stdout)
+		}
 		os.Exit(0)
 	}
 
 	// 下载流程依赖 ffmpeg 做格式转换，提前检查是否可用
 	if err := checkFFmpegAvailable(); err != nil {
-		fmt.Printf("错误: %v\n", err)
-		os.Exit(1)
+		exitWithError("错误: %v", err)
 	}
 
 	// 创建视频列表文件（在下载前创建）
@@ -878,8 +974,7 @@ func main() {
 	}
 
 	if err != nil {
-		fmt.Printf("\n错误: %v\n", err)
-		os.Exit(1)
+		exitWithError("\n错误: %v", err)
 	}
 
 	fmt.Println("\n所有任务完成！")

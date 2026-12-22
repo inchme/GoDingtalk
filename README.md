@@ -6,8 +6,8 @@
 
 ## 前提条件
 
-- **FFmpeg** (用于视频格式转换，程序在下载前会自动检查是否可用)
-- **Google Chrome** (用于自动登录获取 Cookies)
+- **FFmpeg** (用于视频格式转换，程序在下载前会自动检查是否可用；Windows 下可直接把 `ffmpeg.exe` 放在 `GoDingtalk.exe` 同目录，无需配置环境变量)
+- **Google Chrome** (用于自动登录获取 Cookies；Windows 下未安装 Chrome 时会自动回退使用系统自带的 **Microsoft Edge**)
 
 ## 安装
 
@@ -25,7 +25,23 @@ go build -o GoDingtalk .
 
 ## 使用方式
 
-### 下载单个视频
+### 直接双击运行（无需打开 PowerShell）
+
+Windows 下直接双击 `GoDingtalk.exe` 即可进入交互式下载窗口（出错或完成不会闪退）：
+
+1. **单条/批量粘贴链接**：粘贴 1 条或多条回放链接（每行一条，支持直接粘贴钉钉分享文案），粘贴完毕后**按一次空回车**即可开始下载。
+2. **拖入文件批量下载**：将包含链接的 `urls.txt` 直接拖入窗口并按回车开始下载，也可以直接把 `urls.txt` 拖到 `GoDingtalk.exe` 图标上启动批量下载。
+3. **内置常用命令**：
+   - `login`：重新打开浏览器登录钉钉并更新 Cookies
+   - `retry`：重试上一批失败的链接
+   - `dir [路径]`：查看或修改视频保存目录（可直接拖入文件夹，自动保存到 `config.json`）
+   - `thread [数量]`：查看或修改下载线程数（1-100，自动保存到 `config.json`）
+   - `status`：查看当前保存目录、线程数、登录状态与 FFmpeg 状态
+   - `help`：查看使用说明
+   - `c`：在添加链接时清空待下载列表
+   - `q`：退出程序
+
+### 命令行下载单个视频
 
 ```bash
 ./GoDingtalk -url="https://n.dingtalk.com/dingding/live-room/index.html?roomId=XXXX&liveUuid=XXXX"
