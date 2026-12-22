@@ -31,19 +31,26 @@ func TestResolveURL(t *testing.T) {
 	baseURL, _ := url.Parse("https://example.com/path/to/file.m3u8")
 
 	tests := []struct {
+		base     string
 		path     string
 		expected string
 	}{
-		{"https://other.com/file.ts", "https://other.com/file.ts"},
-		{"http://other.com/file.ts", "http://other.com/file.ts"},
-		{"/absolute/path.ts", "https://example.com/absolute/path.ts"},
-		{"relative/path.ts", "https://example.com/path/to/relative/path.ts"},
+		{"https://example.com/path/to/file.m3u8", "https://other.com/file.ts", "https://other.com/file.ts"},
+		{"https://example.com/path/to/file.m3u8", "http://other.com/file.ts", "http://other.com/file.ts"},
+		{"https://example.com/path/to/file.m3u8", "/absolute/path.ts", "https://example.com/absolute/path.ts"},
+		{"https://example.com/path/to/file.m3u8", "relative/path.ts", "https://example.com/path/to/relative/path.ts"},
+		{"https://cdn.example.com/live/play.m3u8?auth_key=abc/def", "seg0.ts?token=1/2", "https://cdn.example.com/live/seg0.ts?token=1/2"},
+		{"https://cdn.example.com/live/play.m3u8?auth_key=abc/def", "/abs/seg.ts?k=v", "https://cdn.example.com/abs/seg.ts?k=v"},
 	}
 
 	for _, tt := range tests {
-		result := ResolveURL(baseURL, tt.path)
+		u := baseURL
+		if tt.base != baseURL.String() {
+			u, _ = url.Parse(tt.base)
+		}
+		result := ResolveURL(u, tt.path)
 		if result != tt.expected {
-			t.Errorf("ResolveURL(%s) = %s; want %s", tt.path, result, tt.expected)
+			t.Errorf("ResolveURL(%s, %s) = %s; want %s", tt.base, tt.path, result, tt.expected)
 		}
 	}
 }

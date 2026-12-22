@@ -1,10 +1,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -694,3 +697,251 @@ func TestResolveInteractiveSaveDir(t *testing.T) {
 		t.Fatalf("shell relative = %q, want %q", gotShell, wantShell)
 	}
 }
+
+func TestSanitizeFileNameWindowsEdgeCases(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"trailing dots and spaces", "第1期培训...  ", "第1期培训"},
+		{"control chars", "a\tb\nc\x7fd", "a_b_c_d"},
+		{"reserved CON", "CON", "_CON"},
+		{"reserved lower nul", "nul", "_nul"},
+		{"reserved COM1 with ext", "COM1.mp4", "_COM1.mp4"},
+		{"only dots", "...", "unnamed_video"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sanitizeFileName(tt.input); got != tt.want {
+				t.Fatalf("sanitizeFileName(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMoveFileAtomically(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "temp.mp4")
+	dst := filepath.Join(tmpDir, "final.mp4")
+	if err := os.WriteFile(src, []byte("mp4-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := moveFileAtomically(src, dst); err != nil {
+		t.Fatalf("moveFileAtomically() error = %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "mp4-data" {
+		t.Fatalf("dst content = %q, want %q", string(data), "mp4-data")
+	}
+	if _, err := os.Stat(dst + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("leftover .part file should not exist")
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("source file should have been moved")
+	}
+}
+
+func buildTestFFmpegZip(t *testing.T, entryName string, content []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create(entryName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractAndDownloadPortableFFmpeg(t *testing.T) {
+	wantContent := []byte("fake-ffmpeg-binary")
+	zipBytes := buildTestFFmpegZip(t, "ffmpeg-7.0-essentials/bin/ffmpeg.exe", wantContent)
+
+	t.Run("extractFFmpegFromZip", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "ffmpeg.exe")
+		if err := extractFFmpegFromZip(bytes.NewReader(zipBytes), int64(len(zipBytes)), dest); err != nil {
+			t.Fatalf("extractFFmpegFromZip() error = %v", err)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantContent) {
+			t.Fatalf("extracted content = %q, want %q", got, wantContent)
+		}
+		if _, err := os.Stat(dest + ".part"); !os.IsNotExist(err) {
+			t.Fatalf("leftover .part file should not exist")
+		}
+	})
+
+	t.Run("downloadPortableFFmpeg", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(zipBytes)
+		}))
+		defer srv.Close()
+
+		dest := filepath.Join(t.TempDir(), "bin", "ffmpeg.exe")
+		var out bytes.Buffer
+		if err := downloadPortableFFmpeg(&out, srv.URL+"/ffmpeg.zip", dest, srv.Client()); err != nil {
+			t.Fatalf("downloadPortableFFmpeg() error = %v", err)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantContent) {
+			t.Fatalf("downloaded content = %q, want %q", got, wantContent)
+		}
+	})
+}
+
+func TestInteractiveSessionNewCommands(t *testing.T) {
+	origOverwrite := overwriteExisting
+	t.Cleanup(func() { overwriteExisting = origOverwrite })
+
+	t.Run("v pastes multi-line clipboard links and downloads", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		s, out, _ := newTestSession("v\n\nq\n", tmpDir)
+		s.readClipboardFunc = func() (string, error) {
+			return "分享1：https://example.com/?roomId=1&liveUuid=a，快看\n# 注释\nhttps://example.com/?roomId=2&liveUuid=b\n", nil
+		}
+		var processed []string
+		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
+			processed = append(processed, urlStr)
+			return "ok", time.Time{}, nil
+		}
+
+		s.Run()
+
+		if len(processed) != 2 {
+			t.Fatalf("processed = %v, want 2 URLs", processed)
+		}
+		if !strings.Contains(out.String(), "已从剪贴板读取 2 条链接") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("overwrite toggle and explicit on/off", func(t *testing.T) {
+		overwriteExisting = false
+		tmpDir := t.TempDir()
+		s, out, _ := newTestSession("overwrite\nstatus\noverwrite off\nq\n", tmpDir)
+		s.Run()
+		if overwriteExisting {
+			t.Fatalf("overwriteExisting = true, want false after 'overwrite off'")
+		}
+		if !strings.Contains(out.String(), "同名覆盖已开启") || !strings.Contains(out.String(), "同名覆盖: 是") || !strings.Contains(out.String(), "同名覆盖已关闭") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("savefail exports lastFailedURLs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		failURL := "https://example.com/?roomId=9&liveUuid=bad"
+		outPath := filepath.Join(tmpDir, "exports", "failed.txt")
+		s, out, _ := newTestSession(failURL+"\n\nsavefail \""+outPath+"\"\nq\n", tmpDir)
+		s.processURLFunc = func(string, string, int, *Config, string, string, int) (string, time.Time, error) {
+			return "", time.Time{}, errors.New("network timeout")
+		}
+
+		s.Run()
+
+		data, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) error = %v", outPath, err)
+		}
+		if got := strings.TrimSpace(string(data)); got != failURL {
+			t.Fatalf("exported = %q, want %q", got, failURL)
+		}
+		if !strings.Contains(out.String(), "已导出 1 条失败链接") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("missing ffmpeg auto-install prompt proceeds immediately", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		u := "https://example.com/?roomId=1&liveUuid=a"
+		s, out, _ := newTestSession(u+"\n\nY\nq\n", tmpDir)
+		ready := false
+		installCalls := 0
+		s.findFFmpegFunc = func() (string, error) {
+			if !ready {
+				return "", errors.New("未找到 ffmpeg")
+			}
+			return "/usr/bin/ffmpeg", nil
+		}
+		s.installFFmpegFunc = func(w io.Writer) error {
+			installCalls++
+			ready = true
+			return nil
+		}
+		processCalls := 0
+		s.processURLFunc = func(string, string, int, *Config, string, string, int) (string, time.Time, error) {
+			processCalls++
+			return "ok", time.Time{}, nil
+		}
+
+		s.Run()
+
+		if installCalls != 1 || processCalls != 1 {
+			t.Fatalf("installCalls=%d processCalls=%d, want 1 and 1", installCalls, processCalls)
+		}
+		if !strings.Contains(out.String(), "FFmpeg 已就绪，继续开始下载") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+
+	t.Run("explicit install-ffmpeg command", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		s, out, _ := newTestSession("install-ffmpeg\nq\n", tmpDir)
+		called := false
+		s.installFFmpegFunc = func(w io.Writer) error {
+			called = true
+			return nil
+		}
+
+		s.Run()
+
+		if !called {
+			t.Fatal("expected installFFmpegFunc to be called")
+		}
+		if !strings.Contains(out.String(), "FFmpeg 已就绪") {
+			t.Fatalf("unexpected output: %s", out.String())
+		}
+	})
+}
+
+type failingDownloaderWithErr struct {
+	fakeDownloader
+	err error
+}
+
+func (f *failingDownloaderWithErr) LastError() error { return f.err }
+
+func TestM3u8DownPropagatesLastError(t *testing.T) {
+	origNew := newDownloader
+	origFFmpeg := ffmpegFunc
+	t.Cleanup(func() {
+		newDownloader = origNew
+		ffmpegFunc = origFFmpeg
+	})
+	newDownloader = func() M3u8Downloader.M3u8Downloader {
+		return &failingDownloaderWithErr{err: errors.New("HTTP 403 forbidden")}
+	}
+	ffmpegFunc = func(ts, tempDir, saveDir string) error { return nil }
+
+	err := M3u8Down("video", "https://example.com/a.m3u8", t.TempDir(), 1, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403 forbidden") {
+		t.Fatalf("M3u8Down() err = %v, want it to contain HTTP 403 forbidden", err)
+	}
+}
+

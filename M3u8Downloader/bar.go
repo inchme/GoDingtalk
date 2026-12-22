@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -91,6 +92,7 @@ type __bar struct {
 	left            int
 	right           int
 	config          *BarConfig //进度条配置
+	startTime       time.Time
 }
 
 type BarConfig struct {
@@ -140,6 +142,7 @@ func NewBarWithConfig(start, total int64, config *BarConfig) Bar {
 		config:          config,
 		left:            0,
 		right:           50,
+		startTime:       time.Now(),
 	}
 	b.config.SetShowModel(b.config.printModel)
 	//fill the area of uncompleted with the uncompleted icon
@@ -210,11 +213,27 @@ func (bc *BarConfig) SetBackColorInTerminal(color PrintColor) {
 func (b *__bar) ReSetRange(start, total int64) {
 	b.currentPosition = start
 	b.total = total
+	b.startTime = time.Now()
 }
 
 // getPercent 获取当前状态百分比
 func (b *__bar) getPercent() float32 {
 	return float32(b.currentPosition) / float32(b.total) * 100
+}
+
+func (b *__bar) renderBar(filled int) []byte {
+	const barWidth = 50
+	if filled > barWidth {
+		filled = barWidth
+	}
+	var buf strings.Builder
+	for i := 0; i < filled; i++ {
+		buf.WriteRune(b.config.completedIcon)
+	}
+	for i := filled; i < barWidth; i++ {
+		buf.WriteByte(BasicUnCompletedIcon)
+	}
+	return []byte(buf.String())
 }
 
 // Update 执行一次记录
@@ -233,17 +252,74 @@ func (b *__bar) Update(cur int64) {
 
 	const barWidth = 50
 	filled := int(b.currentPosition * barWidth / b.total)
-	if filled > barWidth {
-		filled = barWidth
+	b.config.printFunc(b.renderBar(filled), b.percent, b.currentPosition, b.total)
+}
+
+func formatBytesPerSec(bps float64) string {
+	switch {
+	case bps >= 1024*1024:
+		return fmt.Sprintf("%.1f MB/s", bps/(1024*1024))
+	case bps >= 1024:
+		return fmt.Sprintf("%.1f KB/s", bps/1024)
+	default:
+		return fmt.Sprintf("%.0f B/s", bps)
 	}
-	var buf strings.Builder
-	for i := 0; i < filled; i++ {
-		buf.WriteRune(b.config.completedIcon)
+}
+
+func formatETA(d time.Duration) string {
+	if d < 0 {
+		d = 0
 	}
-	for i := filled; i < barWidth; i++ {
-		buf.WriteByte(BasicUnCompletedIcon)
+	totalSec := int64(d.Round(time.Second) / time.Second)
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
 	}
-	b.config.printFunc([]byte(buf.String()), b.percent, b.currentPosition, b.total)
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+// UpdateWithBytes updates the progress bar along with live throughput and ETA.
+func (b *__bar) UpdateWithBytes(cur, bytesDone int64) {
+	if b.total <= 0 {
+		return
+	}
+	if cur < b.currentPosition {
+		return
+	}
+	if cur > b.total {
+		cur = b.total
+	}
+	b.currentPosition = cur
+	b.percent = b.getPercent()
+
+	const barWidth = 50
+	filled := int(b.currentPosition * barWidth / b.total)
+	barStr := string(b.renderBar(filled))
+
+	speedStr := "--"
+	etaStr := "--:--"
+	elapsed := time.Since(b.startTime)
+	if elapsed > 0 && b.currentPosition > 0 {
+		if bytesDone > 0 {
+			speedStr = formatBytesPerSec(float64(bytesDone) / elapsed.Seconds())
+		}
+		if b.currentPosition >= b.total {
+			etaStr = "00:00"
+		} else {
+			remaining := time.Duration(float64(elapsed) * float64(b.total-b.currentPosition) / float64(b.currentPosition))
+			etaStr = formatETA(remaining)
+		}
+	}
+
+	if b.config.printModel {
+		_, _ = fmt.Fprintf(os.Stdout, "\rProgress:[\u001B[%d;%d;%dm%s\u001B[0m] %6.2f%% [%3d/%3d] %8s ETA %s   ",
+			b.config.showWay, b.config.backColor, b.config.frontColor, barStr, b.percent, b.currentPosition, b.total, speedStr, etaStr)
+	} else {
+		_, _ = fmt.Fprintf(os.Stdout, "\rProgress:[%s] %6.2f%% [%3d/%3d] %8s ETA %s   ",
+			barStr, b.percent, b.currentPosition, b.total, speedStr, etaStr)
+	}
 }
 
 // printInLinux 在linux模式下的打印函数
@@ -263,4 +339,5 @@ func (b *__bar) Finish() {
 	b.right = 50
 	b.currentPosition = 0
 	b.percent = 0.0
+	b.startTime = time.Now()
 }

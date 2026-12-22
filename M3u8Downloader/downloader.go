@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -114,7 +115,12 @@ type m3u8downloader struct {
 	successChan IntChannel
 	// stopChan signals publishDownloadTask to stop when workers exit early
 	stopChan chan struct{}
+	// downloadErr stores the latest error from DefaultDownload for callers
+	downloadErr error
 }
+
+// retryBaseDelay is the base delay between segment retries (overridden to 0 in tests).
+var retryBaseDelay = 200 * time.Millisecond
 
 // DownloadConfig 下载配置对象
 // 因为最后还有很多拼接字符串的地方，所以我们尽可能使用[]byte和StringBuilder
@@ -138,6 +144,8 @@ type DownloadConfig struct {
 	errMutex sync.Mutex
 	// completeCount 下载完成的数量（使用原子操作保证线程安全）
 	completeCount int64
+	// downloadedBytes 已下载写入的字节数（原子操作）
+	downloadedBytes int64
 	// TotalNum 总共的下载数量
 	TotalNum int
 }
@@ -223,14 +231,30 @@ func (md *m3u8downloader) httpGetBodyToByte(url string) []byte {
 	return body
 }
 
+// LastError returns the error from the latest DefaultDownload call, if any.
+func (md *m3u8downloader) LastError() error {
+	md.config.errMutex.Lock()
+	defer md.config.errMutex.Unlock()
+	return md.downloadErr
+}
+
+func (md *m3u8downloader) setDownloadErr(err error) {
+	md.config.errMutex.Lock()
+	md.downloadErr = err
+	md.config.errMutex.Unlock()
+}
+
 func (md *m3u8downloader) DefaultDownload() bool {
+	md.setDownloadErr(nil)
 	err := md.Download()
 	if err != nil {
+		md.setDownloadErr(err)
 		fmt.Println(err.Error())
 		return false
 	}
 	err = md.MergeFile()
 	if err != nil {
+		md.setDownloadErr(err)
 		fmt.Println(err.Error())
 		return false
 	}
@@ -287,18 +311,18 @@ func (md *m3u8downloader) showTheBar() {
 	var total = md.config.TotalNum
 	var bar = NewBar(int64(total))
 	bar.Setting().SetShowModel(LinuxTerminal)
-	var ok bool
-	var num int
-	bar.Update(0)
-	for {
-		num, ok = <-md.successChan
-		if !ok {
-			break
+	update := func(n int64) {
+		if bb, ok := bar.(*__bar); ok {
+			bb.UpdateWithBytes(n, atomic.LoadInt64(&md.config.downloadedBytes))
+		} else {
+			bar.Update(n)
 		}
-		bar.Update(int64(num))
+	}
+	update(0)
+	for num := range md.successChan {
+		update(int64(num))
 	}
 	bar.Finish()
-
 }
 
 // reFind 倒序查找 '/'，未找到时返回 -1
@@ -340,8 +364,10 @@ func (md *m3u8downloader) Download() error {
 	md.stopChan = make(chan struct{})
 	md.config.errCount = 0
 	md.config.completeCount = 0
+	atomic.StoreInt64(&md.config.downloadedBytes, 0)
 	md.exception = NoException
 	md.lastErr = nil
+	md.setDownloadErr(nil)
 	md.config.TotalNum = len(md.m3u8ParseResult.M3u8.Segments)
 	md.suffixList = make([]string, md.config.TotalNum)
 	md.waitGroup.Add(md.config.NumOfThreads)
@@ -412,6 +438,7 @@ func (md *m3u8downloader) download(threadId int, handle downloadCallback) {
 		segments = md.m3u8ParseResult.M3u8.Segments[index]
 		fullURL := ResolveURL(md.m3u8ParseResult.URL, segments.URI)
 		//尝试下载，以 body 是否为空判断成功，错误累计达到阈值后停止
+		attempt := 0
 		for {
 			body = md.httpGetBodyToByte(fullURL)
 			if body != nil {
@@ -425,6 +452,14 @@ func (md *m3u8downloader) download(threadId int, handle downloadCallback) {
 			}
 			md.config.errCount++
 			md.config.errMutex.Unlock()
+			attempt++
+			delay := time.Duration(attempt) * retryBaseDelay
+			if delay > time.Second {
+				delay = time.Second
+			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
 		}
 		// 解密 TS 数据
 		if segments.Key != nil {
@@ -489,6 +524,7 @@ func (md *m3u8downloader) SaveAsTsFileAndMergeEncryption(index, threadId int, bo
 		return
 	}
 
+	atomic.AddInt64(&md.config.downloadedBytes, int64(len(body)))
 	count := atomic.AddInt64(&md.config.completeCount, 1)
 	if md.successChan != nil {
 		md.successChan <- int(count)
