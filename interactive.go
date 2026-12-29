@@ -151,7 +151,10 @@ func readURLsFromFile(filePath string) ([]string, error) {
 func resolveInputToken(raw string) (urls []string, sourceFile string, err error) {
 	candidate := cleanDroppedPath(raw)
 	if candidate != "" {
-		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+		if info, statErr := os.Stat(candidate); statErr == nil {
+			if info.IsDir() {
+				return nil, "", fmt.Errorf("这是一个文件夹，请拖入包含链接的 .txt 文件（如需修改保存目录，请返回主菜单选择 4）")
+			}
 			urls, readErr := readURLsFromFile(candidate)
 			return urls, candidate, readErr
 		}
@@ -278,7 +281,6 @@ type InteractiveSession struct {
 	loginFunc         func(*Config) error
 	findFFmpegFunc    func() (string, error)
 	installFFmpegFunc func(io.Writer) error
-	readClipboardFunc func() (string, error)
 	openDirFunc       func(string) error
 	processURLFunc    func(urlStr, saveDir string, thread int, config *Config, videoListFile, fileExt string, processedCount int) (string, time.Time, error)
 }
@@ -298,7 +300,6 @@ func newInteractiveSession(in io.Reader, out io.Writer, config *Config, configPa
 		loginFunc:         startChrome,
 		findFFmpegFunc:    findFFmpeg,
 		installFFmpegFunc: installFFmpegInteractive,
-		readClipboardFunc: readClipboard,
 		openDirFunc:       openDirectory,
 		processURLFunc:    processURL,
 	}
@@ -313,23 +314,24 @@ func (s *InteractiveSession) ensureScanner() *bufio.Scanner {
 }
 
 func (s *InteractiveSession) printStatus() {
-	loginStatus := "未登录(下载时自动登录)"
+	loginStatus := "未登录（请先输入 2 登录）"
 	if s.checkCookies(s.config.CookiesFile) {
 		loginStatus = "已登录"
 	}
-	ffmpegStatus := "未安装(下载时可自动安装)"
+	ffmpegStatus := "未安装（下载时可自动安装）"
 	if _, err := s.findFFmpegFunc(); err == nil {
 		ffmpegStatus = "已就绪"
 	}
 	fmt.Fprintln(s.out, "------------------------------------------------------------")
-	fmt.Fprintf(s.out, "保存目录: %s  |  登录: %s  |  FFmpeg: %s\n", displayAbsPath(s.saveDir), loginStatus, ffmpegStatus)
+	fmt.Fprintf(s.out, "登录状态: %s\n", loginStatus)
+	fmt.Fprintf(s.out, "FFmpeg  : %s\n", ffmpegStatus)
+	fmt.Fprintf(s.out, "保存目录: %s\n", displayAbsPath(s.saveDir))
 	fmt.Fprintln(s.out, "------------------------------------------------------------")
 }
 
 func (s *InteractiveSession) printMenu() {
-	fmt.Fprintln(s.out, "直接粘贴链接（支持多行）或拖入 txt 文件，按空回车开始下载；也可输入数字：")
-	fmt.Fprintln(s.out, "  1. 读取剪贴板链接并下载")
-	fmt.Fprintln(s.out, "  2. 重新登录钉钉")
+	fmt.Fprintln(s.out, "  1. 下载")
+	fmt.Fprintln(s.out, "  2. 登录")
 	fmt.Fprintln(s.out, "  3. 打开保存目录")
 	fmt.Fprintln(s.out, "  4. 修改保存目录")
 	fmt.Fprintln(s.out, "  0. 退出")
@@ -509,27 +511,6 @@ func (s *InteractiveSession) saveFailedURLs(rawPath string) {
 	fmt.Fprintf(s.out, "已导出 %d 条失败链接到: %s\n", len(s.lastFailedURLs), displayAbsPath(target))
 }
 
-func (s *InteractiveSession) readClipboardLinks() ([]string, error) {
-	text, err := s.readClipboardFunc()
-	if err != nil {
-		return nil, err
-	}
-	var found []string
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(stripBOM(rawLine))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		urls, _, lineErr := resolveInputLine(line)
-		if lineErr != nil {
-			continue
-		}
-		found = append(found, urls...)
-	}
-	unique, _ := dedupeURLs(found)
-	return unique, nil
-}
-
 func (s *InteractiveSession) updateSaveDir(raw string, scanner *bufio.Scanner) {
 	input := strings.TrimSpace(raw)
 	if input == "" {
@@ -574,106 +555,47 @@ func appendUniquePending(pending, incoming []string) ([]string, int, int) {
 	return pending, added, dups
 }
 
-func (s *InteractiveSession) Run() {
-	s.interactive = true
-	defer func() { s.interactive = false }()
-
-	s.printStatus()
-	s.printMenu()
-
-	scanner := s.ensureScanner()
+func (s *InteractiveSession) runDownloadMode(scanner *bufio.Scanner) bool {
+	fmt.Fprintln(s.out, "\n--- 下载 ---")
+	if !s.checkCookies(s.config.CookiesFile) {
+		fmt.Fprintln(s.out, "提示: 当前尚未登录钉钉，建议输入 0 返回主菜单后先选 2 登录（若继续添加，开始下载时也会自动打开浏览器登录）。")
+	}
+	fmt.Fprintln(s.out, "请粘贴回放链接（支持多条）或拖入 .txt 文件，添加完后直接按回车开始下载（输入 0 返回）")
 
 	var pending []string
 	for {
 		if len(pending) == 0 {
-			fmt.Fprint(s.out, "\n请输入链接 / 拖入文件 / 数字(0-4) > ")
+			fmt.Fprint(s.out, "请输入链接或拖入 .txt 文件 > ")
 		} else {
-			fmt.Fprintf(s.out, "已添加 %d 条，继续粘贴或按回车开始下载（输入 0 清空）> ", len(pending))
+			fmt.Fprintf(s.out, "已准备 %d 条链接，继续添加或直接按回车开始下载（输入 0 取消返回）> ", len(pending))
 		}
 
 		if !scanner.Scan() {
-			break
+			if len(pending) > 0 {
+				s.runBatchWithFollowup(pending)
+			}
+			return false
 		}
 
 		trimmed := strings.TrimSpace(stripBOM(scanner.Text()))
 		if trimmed == "" {
 			if len(pending) > 0 {
 				s.runBatchWithFollowup(pending)
-				pending = nil
+				return true
 			}
+			fmt.Fprintln(s.out, "提示: 尚未添加链接，请粘贴链接、拖入 .txt 文件，或输入 0 返回主菜单。")
 			continue
 		}
 		if strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-
-		lower := strings.ToLower(trimmed)
-		if lower == "q" || lower == "quit" || lower == "exit" {
-			fmt.Fprintln(s.out, "再见！")
-			return
-		}
-
-		if len(pending) > 0 {
-			if trimmed == "0" {
-				pending = nil
-				fmt.Fprintln(s.out, "已清空待下载列表。")
-				continue
+		if trimmed == "0" {
+			if len(pending) > 0 {
+				fmt.Fprintln(s.out, "已取消本次下载，返回主菜单。")
+			} else {
+				fmt.Fprintln(s.out, "已返回主菜单。")
 			}
-			if trimmed == "1" {
-				urls, err := s.readClipboardLinks()
-				if err != nil {
-					fmt.Fprintf(s.out, "错误: 读取剪贴板失败: %v\n", err)
-					continue
-				}
-				if len(urls) == 0 {
-					fmt.Fprintln(s.out, "提示: 剪贴板中未找到有效回放链接或文件。")
-					continue
-				}
-				var added, dups int
-				pending, added, dups = appendUniquePending(pending, urls)
-				dupNote := ""
-				if dups > 0 {
-					dupNote = fmt.Sprintf("，已自动去重 %d 条", dups)
-				}
-				fmt.Fprintf(s.out, "已从剪贴板读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", added, len(pending), dupNote)
-				continue
-			}
-		} else {
-			switch trimmed {
-			case "0":
-				fmt.Fprintln(s.out, "再见！")
-				return
-			case "1":
-				urls, err := s.readClipboardLinks()
-				if err != nil {
-					fmt.Fprintf(s.out, "错误: 读取剪贴板失败: %v\n", err)
-					continue
-				}
-				if len(urls) == 0 {
-					fmt.Fprintln(s.out, "提示: 剪贴板中未找到有效回放链接或文件。")
-					continue
-				}
-				fmt.Fprintf(s.out, "已从剪贴板读取 %d 条链接，开始下载...\n", len(urls))
-				s.runBatchWithFollowup(urls)
-				continue
-			case "2":
-				if err := s.loginFunc(s.config); err != nil {
-					fmt.Fprintf(s.out, "错误: 获取 Cookies 失败: %v\n", err)
-				} else {
-					fmt.Fprintln(s.out, "登录成功，Cookies 已更新！")
-				}
-				continue
-			case "3":
-				if err := s.openDirFunc(s.saveDir); err != nil {
-					fmt.Fprintf(s.out, "错误: 打开保存目录失败: %v\n", err)
-				} else {
-					fmt.Fprintf(s.out, "已打开保存目录: %s\n", displayAbsPath(s.saveDir))
-				}
-				continue
-			case "4":
-				s.updateSaveDir("", scanner)
-				continue
-			}
+			return true
 		}
 
 		urls, sourceFiles, err := resolveInputLine(trimmed)
@@ -685,6 +607,7 @@ func (s *InteractiveSession) Run() {
 			fmt.Fprintf(s.out, "警告: 文件 %s 中未找到有效链接。\n", strings.Join(sourceFiles, ", "))
 			continue
 		}
+
 		var added, dups int
 		pending, added, dups = appendUniquePending(pending, urls)
 		dupNote := ""
@@ -693,18 +616,83 @@ func (s *InteractiveSession) Run() {
 		}
 		switch len(sourceFiles) {
 		case 0:
-			fmt.Fprintf(s.out, "已添加 %d 条链接（当前共 %d 条%s，可继续粘贴或直接按回车开始下载）\n", added, len(pending), dupNote)
+			fmt.Fprintf(s.out, "已添加 %d 条链接（当前共 %d 条%s）\n", added, len(pending), dupNote)
 		case 1:
-			fmt.Fprintf(s.out, "已从 %s 读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", sourceFiles[0], added, len(pending), dupNote)
+			fmt.Fprintf(s.out, "已拖入: %s（共 %d 条链接，当前共 %d 条%s）\n", sourceFiles[0], added, len(pending), dupNote)
 		default:
-			fmt.Fprintf(s.out, "已从 %d 个文件读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", len(sourceFiles), added, len(pending), dupNote)
+			fmt.Fprintf(s.out, "已拖入 %d 个文件（共 %d 条链接，当前共 %d 条%s）\n", len(sourceFiles), added, len(pending), dupNote)
+		}
+	}
+}
+
+func (s *InteractiveSession) Run() {
+	s.interactive = true
+	defer func() { s.interactive = false }()
+
+	scanner := s.ensureScanner()
+	needMenu := true
+
+	for {
+		if needMenu {
+			s.printStatus()
+			s.printMenu()
+			needMenu = false
+		}
+		fmt.Fprint(s.out, "\n请选择 (0-4) > ")
+
+		if !scanner.Scan() {
+			break
+		}
+
+		trimmed := strings.TrimSpace(stripBOM(scanner.Text()))
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		lower := strings.ToLower(trimmed)
+		if lower == "q" || lower == "quit" || lower == "exit" {
+			fmt.Fprintln(s.out, "再见！")
+			return
+		}
+
+		switch trimmed {
+		case "0":
+			fmt.Fprintln(s.out, "再见！")
+			return
+		case "1":
+			if !s.runDownloadMode(scanner) {
+				if err := scanner.Err(); err != nil {
+					fmt.Fprintf(s.out, "\n读取输入时出错: %v\n", err)
+				}
+				return
+			}
+			needMenu = true
+		case "2":
+			if err := s.loginFunc(s.config); err != nil {
+				fmt.Fprintf(s.out, "错误: 获取 Cookies 失败: %v\n", err)
+			} else {
+				fmt.Fprintln(s.out, "登录成功，Cookies 已更新！")
+			}
+			needMenu = true
+		case "3":
+			if err := s.openDirFunc(s.saveDir); err != nil {
+				fmt.Fprintf(s.out, "错误: 打开保存目录失败: %v\n", err)
+			} else {
+				fmt.Fprintf(s.out, "已打开保存目录: %s\n", displayAbsPath(s.saveDir))
+			}
+		case "4":
+			s.updateSaveDir("", scanner)
+			needMenu = true
+		default:
+			if urls, files, err := resolveInputLine(trimmed); err == nil && (len(urls) > 0 || len(files) > 0) {
+				fmt.Fprintln(s.out, "提示: 请先输入 1 进入下载模式，再粘贴链接或拖入文件。")
+			} else {
+				fmt.Fprintln(s.out, "提示: 无效选择，请输入数字 0-4。")
+			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintf(s.out, "\n读取输入时出错: %v\n", err)
-	}
-	if len(pending) > 0 {
-		s.runBatchWithFollowup(pending)
 	}
 }

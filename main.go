@@ -117,18 +117,22 @@ var windowsReservedNames = map[string]struct{}{
 	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
 }
 
-// sanitizeFileName 清理文件名中的非法字符并兼容 Windows 命名限制
-func sanitizeFileName(fileName string) string {
+func replaceControlAndInvalidChars(s string) string {
 	var b strings.Builder
-	b.Grow(len(fileName))
-	for _, r := range fileName {
+	b.Grow(len(s))
+	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
 			b.WriteByte('_')
 			continue
 		}
 		b.WriteRune(r)
 	}
-	sanitized := sanitizeInvalidChars.ReplaceAllString(b.String(), "_")
+	return sanitizeInvalidChars.ReplaceAllString(b.String(), "_")
+}
+
+// sanitizeFileName 清理文件名中的非法字符并兼容 Windows 命名限制
+func sanitizeFileName(fileName string) string {
+	sanitized := replaceControlAndInvalidChars(fileName)
 	// Windows 不允许文件名以空格或点结尾
 	sanitized = strings.TrimRight(sanitized, " .")
 
@@ -160,7 +164,7 @@ func videoName(title string, publishedAt time.Time) string {
 	if publishedAt.IsZero() {
 		return sanitizeFileName(title)
 	}
-	name := sanitizeInvalidChars.ReplaceAllString(title, "_")
+	name := replaceControlAndInvalidChars(title)
 	suffix := "_" + publishedAt.Format(videoTimeLayout)
 	// 为最长扩展名 .mp4 预留空间，兼容常见文件系统的 255 字节限制。
 	const maxBaseNameBytes = 255 - len(".mp4")
@@ -665,7 +669,7 @@ func getLiveRoomPublicInfo(roomId, liveUuid, saveDir string, Thread int, config 
 	}
 	// 确保 PC_SESSION 使用 LV_PC_SESSION 的值
 	CookiepcSession, ok := cookies["LV_PC_SESSION"]
-	if !ok {
+	if !ok || strings.TrimSpace(CookiepcSession) == "" {
 		return "", time.Time{}, fmt.Errorf("未找到 LV_PC_SESSION Cookie，请重新登录")
 	}
 	cookieStr.WriteString(fmt.Sprintf("PC_SESSION=%s", CookiepcSession))
@@ -940,8 +944,8 @@ func checkCookiesValid(cookiesFile string) bool {
 		return false
 	}
 
-	// 检查关键cookie是否存在
-	if _, ok := cookies["LV_PC_SESSION"]; !ok {
+	// 检查关键cookie是否存在且非空
+	if val, ok := cookies["LV_PC_SESSION"]; !ok || strings.TrimSpace(val) == "" {
 		return false
 	}
 
