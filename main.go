@@ -206,11 +206,12 @@ const dingtalkUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Apple
 var httpClient *http.Client
 
 var (
-	newDownloader  = M3u8Downloader.NewDownloader
-	ffmpegFunc     = ffmpeg
-	tempDirFactory = generateUniqueTempDir
-	tempDirCleanup = cleanupTempDir
-	executablePath = os.Executable
+	newDownloader    = M3u8Downloader.NewDownloader
+	ffmpegFunc       = ffmpeg
+	tempDirFactory   = generateUniqueTempDir
+	tempDirCleanup   = cleanupTempDir
+	executablePath   = os.Executable
+	setFileTimesFunc = setFileTimes
 
 	errVideoAlreadyExists = errors.New("video already exists")
 	overwriteExisting     bool
@@ -763,6 +764,12 @@ func getLiveRoomPublicInfo(roomId, liveUuid, saveDir string, Thread int, config 
 
 	if err := M3u8Down(name, playbackUrl, saveDir, Thread, tempDir); err != nil {
 		return title, publishedAt, err
+	}
+	if !publishedAt.IsZero() {
+		mp4Path := filepath.Join(saveDir, sanitizeFileName(name)+".mp4")
+		if err := setFileTimesFunc(mp4Path, publishedAt); err != nil {
+			fmt.Printf("警告: 同步文件时间失败: %v\n", err)
+		}
 	}
 
 	return title, publishedAt, nil

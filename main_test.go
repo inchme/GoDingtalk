@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -636,6 +637,34 @@ func TestFFmpegError(t *testing.T) {
 	}
 }
 
+func TestSetFileTimes(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "demo.mp4")
+	if err := os.WriteFile(tmpFile, []byte("mp4"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	wantTime := time.Date(2026, 12, 20, 8, 59, 20, 0, time.Local)
+	if err := setFileTimes(tmpFile, wantTime); err != nil {
+		t.Fatalf("setFileTimes() error = %v", err)
+	}
+	info, err := os.Stat(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("ModTime = %v, want %v", info.ModTime(), wantTime)
+	}
+	if err := setFileTimes(tmpFile, time.Time{}); err != nil {
+		t.Fatalf("setFileTimes(zero) error = %v", err)
+	}
+	info, err = os.Stat(tmpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantTime) {
+		t.Fatalf("ModTime after zero = %v, want %v", info.ModTime(), wantTime)
+	}
+}
+
 func TestFindFFmpeg(t *testing.T) {
 	oldPath := os.Getenv("PATH")
 	if err := os.Setenv("PATH", t.TempDir()); err != nil {
@@ -750,12 +779,14 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 	originalFFmpeg := ffmpegFunc
 	originalTempDirFactory := tempDirFactory
 	originalTempDirCleanup := tempDirCleanup
+	originalSetFileTimes := setFileTimesFunc
 	t.Cleanup(func() {
 		httpClient = originalHTTPClient
 		newDownloader = originalNewDownloader
 		ffmpegFunc = originalFFmpeg
 		tempDirFactory = originalTempDirFactory
 		tempDirCleanup = originalTempDirCleanup
+		setFileTimesFunc = originalSetFileTimes
 	})
 
 	tmpDir := t.TempDir()
@@ -773,6 +804,11 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 		fd := &fakeDownloader{defaultDownload: true}
 		newDownloader = func() M3u8Downloader.M3u8Downloader { return fd }
 		ffmpegFunc = func(ts, tempDir, saveDir string) error { return nil }
+		setFileTimesCalled := false
+		setFileTimesFunc = func(path string, tm time.Time) error {
+			setFileTimesCalled = true
+			return nil
+		}
 
 		var createdTempDir string
 		tempDirFactory = func(saveDir string) (string, error) {
@@ -794,6 +830,9 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 		if !publishedAt.IsZero() {
 			t.Fatalf("publishedAt = %v, want zero when API has no time field", publishedAt)
 		}
+		if setFileTimesCalled {
+			t.Fatal("setFileTimesFunc should not be called when API has no publish time")
+		}
 		if fd.movieName != "demo_title" {
 			t.Fatalf("movie name = %q, want %q", fd.movieName, "demo_title")
 		}
@@ -813,6 +852,13 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 		ffmpegFunc = func(ts, tempDir, saveDir string) error { return nil }
 		tempDirFactory = func(saveDir string) (string, error) { return os.MkdirTemp(saveDir, "time-*") }
 		tempDirCleanup = cleanupTempDir
+		var gotTimePath string
+		var gotTime time.Time
+		setFileTimesFunc = func(path string, tm time.Time) error {
+			gotTimePath = path
+			gotTime = tm
+			return nil
+		}
 
 		title, publishedAt, err := getLiveRoomPublicInfo("room", "uuid", tmpDir, 2, config)
 		if err != nil {
@@ -829,6 +875,28 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 		}
 		if !strings.HasPrefix(fd.movieName, publishedAt.Format(videoTimeLayout)+"_") {
 			t.Fatalf("movie name %q should start with publish time prefix", fd.movieName)
+		}
+		wantPath := filepath.Join(tmpDir, videoName("周会", publishedAt)+".mp4")
+		if gotTimePath != wantPath || !gotTime.Equal(publishedAt) {
+			t.Fatalf("setFileTimesFunc(%q, %v), want (%q, %v)", gotTimePath, gotTime, wantPath, publishedAt)
+		}
+	})
+
+	t.Run("file time sync error is non-fatal", func(t *testing.T) {
+		httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return jsonHTTPResponse(`{"openLiveDetailModel":{"title":"周会2","playbackUrl":"https://example.com/media.m3u8","startTime":1735689600000}}`), nil
+		})}
+
+		newDownloader = func() M3u8Downloader.M3u8Downloader { return &fakeDownloader{defaultDownload: true} }
+		ffmpegFunc = func(ts, tempDir, saveDir string) error { return nil }
+		tempDirFactory = func(saveDir string) (string, error) { return os.MkdirTemp(saveDir, "time-err-*") }
+		tempDirCleanup = cleanupTempDir
+		setFileTimesFunc = func(path string, tm time.Time) error {
+			return errors.New("permission denied")
+		}
+
+		if _, _, err := getLiveRoomPublicInfo("room", "uuid", tmpDir, 2, config); err != nil {
+			t.Fatalf("getLiveRoomPublicInfo() error = %v, want nil on non-fatal timestamp sync error", err)
 		}
 	})
 
