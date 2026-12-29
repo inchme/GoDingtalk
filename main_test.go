@@ -318,14 +318,29 @@ func TestVideoName(t *testing.T) {
 	if got := videoName("周会", time.Time{}); got != "周会" {
 		t.Fatalf("videoName() without publish time = %q, want %q", got, "周会")
 	}
-	if got := videoName("a/b", publishedAt); got != "a_b_20250304_090507" {
-		t.Fatalf("videoName() = %q, want %q", got, "a_b_20250304_090507")
+	tests := []struct {
+		title string
+		want  string
+	}{
+		{"a/b", "20250304_090507_a_b"},
+		{"a\tb\nc\rd", "20250304_090507_a_b_c_d"},
+		{"第1期培训...  ", "20250304_090507_第1期培训"},
+		{"", "20250304_090507"},
+		{"...", "20250304_090507"},
 	}
-	if got := videoName("a\tb\nc\rd", publishedAt); got != "a_b_c_d_20250304_090507" {
-		t.Fatalf("videoName() with control chars = %q, want %q", got, "a_b_c_d_20250304_090507")
+	for _, tt := range tests {
+		got := videoName(tt.title, publishedAt)
+		if got != tt.want {
+			t.Fatalf("videoName(%q) = %q, want %q", tt.title, got, tt.want)
+		}
+		if sanitized := sanitizeFileName(got); sanitized != got {
+			t.Fatalf("sanitizeFileName(%q) = %q, want unchanged", got, sanitized)
+		}
 	}
-	if got := videoName("", publishedAt); got != "_20250304_090507" {
-		t.Fatalf("empty title behavior changed: %q", got)
+	older := videoName("15图形-空间重组1", time.Date(2026, 12, 21, 15, 29, 34, 0, time.Local))
+	newer := videoName("15.数量关系-工程问题-具体单位型", time.Date(2026, 12, 27, 8, 58, 59, 0, time.Local))
+	if !(older < newer) {
+		t.Fatalf("expected chronological name order: %q < %q", older, newer)
 	}
 	longTitle := strings.Repeat("周", 100)
 	if got := videoName(longTitle, time.Time{}); got != longTitle {
@@ -340,8 +355,11 @@ func TestVideoNameLongTitle(t *testing.T) {
 		if !utf8.ValidString(name) || len(name+".mp4") > 255 {
 			t.Fatalf("invalid or oversized filename: %q", name)
 		}
-		if !strings.HasSuffix(name, "_20250304_090507") {
-			t.Fatalf("publish time lost: %q", name)
+		if !strings.HasPrefix(name, "20250304_090507_") {
+			t.Fatalf("publish time prefix lost: %q", name)
+		}
+		if sanitized := sanitizeFileName(name); sanitized != name {
+			t.Fatalf("sanitizeFileName(%q) = %q, want unchanged", name, sanitized)
 		}
 		if name == videoName(title+"另一场", publishedAt) {
 			t.Fatalf("distinct titles produced the same filename: %q", name)
@@ -363,7 +381,7 @@ func TestVideoNameWithRealPublishTime(t *testing.T) {
 	}
 	publishedAt := extractPublishedAt(detail).In(time.FixedZone("CST", 8*3600))
 
-	if got, want := videoName("古晶发起的直播", publishedAt), "古晶发起的直播_20260715_194142"; got != want {
+	if got, want := videoName("古晶发起的直播", publishedAt), "20260715_194142_古晶发起的直播"; got != want {
 		t.Fatalf("videoName() = %q, want %q", got, want)
 	}
 }
@@ -809,8 +827,8 @@ func TestGetLiveRoomPublicInfo(t *testing.T) {
 		if want := videoName("周会", publishedAt); fd.movieName != want {
 			t.Fatalf("movie name = %q, want %q", fd.movieName, want)
 		}
-		if !strings.Contains(fd.movieName, publishedAt.Format(videoTimeLayout)) {
-			t.Fatalf("movie name %q should contain publish time", fd.movieName)
+		if !strings.HasPrefix(fd.movieName, publishedAt.Format(videoTimeLayout)+"_") {
+			t.Fatalf("movie name %q should start with publish time prefix", fd.movieName)
 		}
 	})
 

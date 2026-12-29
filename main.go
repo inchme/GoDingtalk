@@ -159,26 +159,31 @@ const videoTimeLayout = "20060102_150405"
 // publishedAtFields 直播发布时间字段（毫秒时间戳），startTime 为开播时间，endTime 为结束时间
 var publishedAtFields = []string{"startTime", "endTime"}
 
-// videoName 由标题和发布时间组成保存用的文件名，避免同名视频互相覆盖
+// videoName 由发布时间和标题组成保存用的文件名，按名称排序时可直接按时间先后排列，同时避免同名视频互相覆盖
 func videoName(title string, publishedAt time.Time) string {
 	if publishedAt.IsZero() {
 		return sanitizeFileName(title)
 	}
-	name := replaceControlAndInvalidChars(title)
-	suffix := "_" + publishedAt.Format(videoTimeLayout)
+	timeStr := publishedAt.Format(videoTimeLayout)
+	prefix := timeStr + "_"
+	name := strings.TrimRight(replaceControlAndInvalidChars(title), " .")
 	// 为最长扩展名 .mp4 预留空间，兼容常见文件系统的 255 字节限制。
 	const maxBaseNameBytes = 255 - len(".mp4")
-	if len(name)+len(suffix) > maxBaseNameBytes {
+	if len(prefix)+len(name) > maxBaseNameBytes {
 		// 原始标题的短哈希避免共享长前缀的标题在截断后重名。
 		hash := sha256.Sum256([]byte(title))
-		suffix = fmt.Sprintf("_%x", hash[:6]) + suffix
-		budget := maxBaseNameBytes - len(suffix)
+		hashSuffix := fmt.Sprintf("_%x", hash[:6])
+		budget := maxBaseNameBytes - len(prefix) - len(hashSuffix)
 		for len(name) > budget {
 			_, size := utf8.DecodeLastRuneInString(name)
 			name = name[:len(name)-size]
 		}
+		return prefix + name + hashSuffix
 	}
-	return name + suffix
+	if name == "" {
+		return timeStr
+	}
+	return prefix + name
 }
 
 // extractPublishedAt 从直播详情中解析发布时间，接口未返回时返回零值
