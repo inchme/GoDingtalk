@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -314,46 +313,26 @@ func (s *InteractiveSession) ensureScanner() *bufio.Scanner {
 }
 
 func (s *InteractiveSession) printStatus() {
-	fmt.Fprintln(s.out, "------------------------------------------------------------")
-	fmt.Fprintf(s.out, "保存目录: %s\n", displayAbsPath(s.saveDir))
-	fmt.Fprintf(s.out, "下载线程: %d\n", s.thread)
-	if overwriteExisting {
-		fmt.Fprintln(s.out, "同名覆盖: 是（强制重新下载并覆盖）")
-	} else {
-		fmt.Fprintln(s.out, "同名覆盖: 否（自动跳过已存在视频）")
-	}
+	loginStatus := "未登录(下载时自动登录)"
 	if s.checkCookies(s.config.CookiesFile) {
-		fmt.Fprintln(s.out, "登录状态: 已登录")
-	} else {
-		fmt.Fprintln(s.out, "登录状态: 未登录（下载时将自动打开浏览器登录）")
+		loginStatus = "已登录"
 	}
-	if ffmpegPath, err := s.findFFmpegFunc(); err == nil {
-		fmt.Fprintf(s.out, "FFmpeg  : 已就绪 (%s)\n", ffmpegPath)
-	} else {
-		fmt.Fprintln(s.out, "FFmpeg  : 未找到（可输入 install-ffmpeg 自动安装，或放 ffmpeg.exe 到程序同目录）")
+	ffmpegStatus := "未安装(下载时可自动安装)"
+	if _, err := s.findFFmpegFunc(); err == nil {
+		ffmpegStatus = "已就绪"
 	}
+	fmt.Fprintln(s.out, "------------------------------------------------------------")
+	fmt.Fprintf(s.out, "保存目录: %s  |  登录: %s  |  FFmpeg: %s\n", displayAbsPath(s.saveDir), loginStatus, ffmpegStatus)
 	fmt.Fprintln(s.out, "------------------------------------------------------------")
 }
 
-func (s *InteractiveSession) printHelp() {
-	fmt.Fprintln(s.out, "使用说明:")
-	fmt.Fprintln(s.out, "  • 单条下载: 粘贴 1 条回放链接，回车后再按一次空回车开始下载")
-	fmt.Fprintln(s.out, "  • 批量下载: 每行粘贴 1 条链接，全部粘贴完后按一次空回车开始下载（自动去重并跳过已下载的同名 mp4）")
-	fmt.Fprintln(s.out, "  • 文件批量: 直接把一个或多个 urls.txt 拖入此窗口（或拖到程序图标上）")
-	fmt.Fprintln(s.out, "常用命令:")
-	fmt.Fprintln(s.out, "  v / paste      直接读取剪贴板中的链接（支持多行）")
-	fmt.Fprintln(s.out, "  login          重新打开浏览器登录钉钉并更新 Cookies")
-	fmt.Fprintln(s.out, "  retry          重试上一批失败的链接")
-	fmt.Fprintln(s.out, "  savefail [文件] 导出上一批失败的链接到 failed_urls.txt")
-	fmt.Fprintln(s.out, "  overwrite      切换是否覆盖已存在的同名 mp4（默认自动跳过）")
-	fmt.Fprintln(s.out, "  install-ffmpeg 自动安装或下载 FFmpeg（Windows 支持 winget / 便携版）")
-	fmt.Fprintln(s.out, "  open           在文件管理器中打开当前保存目录")
-	fmt.Fprintln(s.out, "  dir [路径]     查看或修改视频保存目录（可直接拖入文件夹）")
-	fmt.Fprintln(s.out, "  thread [数量]  查看或修改下载线程数 (1-100)")
-	fmt.Fprintln(s.out, "  status         查看当前环境与配置状态")
-	fmt.Fprintln(s.out, "  help           显示此帮助")
-	fmt.Fprintln(s.out, "  c              清空当前待下载列表（添加链接时生效）")
-	fmt.Fprintln(s.out, "  q              退出程序")
+func (s *InteractiveSession) printMenu() {
+	fmt.Fprintln(s.out, "直接粘贴链接（支持多行）或拖入 txt 文件，按空回车开始下载；也可输入数字：")
+	fmt.Fprintln(s.out, "  1. 读取剪贴板链接并下载")
+	fmt.Fprintln(s.out, "  2. 重新登录钉钉")
+	fmt.Fprintln(s.out, "  3. 打开保存目录")
+	fmt.Fprintln(s.out, "  4. 修改保存目录")
+	fmt.Fprintln(s.out, "  0. 退出")
 }
 
 func (s *InteractiveSession) downloadBatch(urls []string) (int, []string) {
@@ -392,8 +371,10 @@ func (s *InteractiveSession) downloadBatch(urls []string) (int, []string) {
 					}
 				}
 			}
+			fmt.Fprintln(s.out, "提示: 放好 ffmpeg.exe 后可选择 1 重试。")
+		} else {
+			fmt.Fprintln(s.out, "提示: 请先双击程序按提示自动安装 FFmpeg，或将 ffmpeg.exe 放到程序同目录。")
 		}
-		fmt.Fprintln(s.out, "提示: 放好 ffmpeg.exe（或输入 install-ffmpeg）后可直接输入 retry 重试")
 		s.lastFailedURLs = queue
 		return 0, queue
 	}
@@ -412,7 +393,6 @@ ffmpegReady:
 	skipped := 0
 	var failedURLs []string
 	var failedReasons []string
-	needRelogin := false
 	reloggedInBatch := false
 
 	for i := 0; i < len(queue); i++ {
@@ -446,9 +426,6 @@ ffmpegReady:
 			fmt.Fprintf(s.out, "失败: %v\n", err)
 			failedURLs = append(failedURLs, urlStr)
 			failedReasons = append(failedReasons, err.Error())
-			if isAuthError(err) {
-				needRelogin = true
-			}
 		} else {
 			succeeded++
 		}
@@ -468,15 +445,31 @@ ffmpegReady:
 		for i, u := range failedURLs {
 			fmt.Fprintf(s.out, "  %d. %s\n     原因: %s\n", i+1, u, failedReasons[i])
 		}
-		if needRelogin {
-			fmt.Fprintln(s.out, "提示: 检测到登录可能已过期，请先输入 login 重新登录，再输入 retry 重试，或输入 savefail 导出失败链接到文件。")
-		} else {
-			fmt.Fprintln(s.out, "提示: 输入 retry 重试，或输入 savefail 导出失败链接到文件。")
-		}
 	}
 	fmt.Fprintln(s.out, "==================================================")
 
 	return succeeded, failedURLs
+}
+
+func (s *InteractiveSession) runBatchWithFollowup(urls []string) {
+	_, failed := s.downloadBatch(urls)
+	scanner := s.ensureScanner()
+	for s.interactive && len(failed) > 0 {
+		fmt.Fprintf(s.out, "有 %d 条下载失败：输入 1 立即重试，输入 2 导出到 failed_urls.txt，直接回车返回 > ", len(failed))
+		if !scanner.Scan() {
+			return
+		}
+		choice := strings.TrimSpace(scanner.Text())
+		switch choice {
+		case "1":
+			_, failed = s.downloadBatch(failed)
+		case "2":
+			s.saveFailedURLs("")
+			return
+		default:
+			return
+		}
+	}
 }
 
 func (s *InteractiveSession) saveConfigQuietly() {
@@ -516,11 +509,10 @@ func (s *InteractiveSession) saveFailedURLs(rawPath string) {
 	fmt.Fprintf(s.out, "已导出 %d 条失败链接到: %s\n", len(s.lastFailedURLs), displayAbsPath(target))
 }
 
-func (s *InteractiveSession) pasteFromClipboard(pending []string) []string {
+func (s *InteractiveSession) readClipboardLinks() ([]string, error) {
 	text, err := s.readClipboardFunc()
 	if err != nil {
-		fmt.Fprintf(s.out, "错误: 读取剪贴板失败: %v\n", err)
-		return pending
+		return nil, err
 	}
 	var found []string
 	for _, rawLine := range strings.Split(text, "\n") {
@@ -534,18 +526,8 @@ func (s *InteractiveSession) pasteFromClipboard(pending []string) []string {
 		}
 		found = append(found, urls...)
 	}
-	if len(found) == 0 {
-		fmt.Fprintln(s.out, "提示: 剪贴板中未找到有效回放链接或文件。")
-		return pending
-	}
-	var added, dups int
-	pending, added, dups = appendUniquePending(pending, found)
-	dupNote := ""
-	if dups > 0 {
-		dupNote = fmt.Sprintf("，已自动去重 %d 条", dups)
-	}
-	fmt.Fprintf(s.out, "已从剪贴板读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", added, len(pending), dupNote)
-	return pending
+	unique, _ := dedupeURLs(found)
+	return unique, nil
 }
 
 func (s *InteractiveSession) updateSaveDir(raw string, scanner *bufio.Scanner) {
@@ -573,30 +555,6 @@ func (s *InteractiveSession) updateSaveDir(raw string, scanner *bufio.Scanner) {
 	fmt.Fprintf(s.out, "保存目录已更新为: %s\n", displayAbsPath(s.saveDir))
 }
 
-func (s *InteractiveSession) updateThread(raw string, scanner *bufio.Scanner) {
-	input := strings.TrimSpace(raw)
-	if input == "" {
-		fmt.Fprint(s.out, "请输入下载线程数 (1-100，留空取消) > ")
-		if !scanner.Scan() {
-			return
-		}
-		input = strings.TrimSpace(scanner.Text())
-	}
-	if input == "" {
-		fmt.Fprintln(s.out, "已取消修改线程数。")
-		return
-	}
-	n, err := strconv.Atoi(input)
-	if err != nil || n < 1 || n > 100 {
-		fmt.Fprintln(s.out, "错误: 线程数必须是 1-100 之间的整数。")
-		return
-	}
-	s.thread = n
-	s.config.ThreadCount = n
-	s.saveConfigQuietly()
-	fmt.Fprintf(s.out, "下载线程数已更新为: %d\n", s.thread)
-}
-
 func appendUniquePending(pending, incoming []string) ([]string, int, int) {
 	seen := make(map[string]struct{}, len(pending)+len(incoming))
 	for _, u := range pending {
@@ -620,18 +578,17 @@ func (s *InteractiveSession) Run() {
 	s.interactive = true
 	defer func() { s.interactive = false }()
 
-	fmt.Fprintln(s.out, "\n交互式下载模式（支持单条/多条链接批量下载、拖入 txt 文件）")
 	s.printStatus()
-	s.printHelp()
+	s.printMenu()
 
 	scanner := s.ensureScanner()
 
 	var pending []string
 	for {
 		if len(pending) == 0 {
-			fmt.Fprint(s.out, "\n请输入链接 / 拖入 txt 文件 / 命令 > ")
+			fmt.Fprint(s.out, "\n请输入链接 / 拖入文件 / 数字(0-4) > ")
 		} else {
-			fmt.Fprintf(s.out, "继续输入链接 (已添加 %d 条，直接按回车开始下载，输入 c 清空) > ", len(pending))
+			fmt.Fprintf(s.out, "已添加 %d 条，继续粘贴或按回车开始下载（输入 0 清空）> ", len(pending))
 		}
 
 		if !scanner.Scan() {
@@ -641,7 +598,7 @@ func (s *InteractiveSession) Run() {
 		trimmed := strings.TrimSpace(stripBOM(scanner.Text()))
 		if trimmed == "" {
 			if len(pending) > 0 {
-				s.downloadBatch(pending)
+				s.runBatchWithFollowup(pending)
 				pending = nil
 			}
 			continue
@@ -656,95 +613,65 @@ func (s *InteractiveSession) Run() {
 			return
 		}
 
-		if lower == "v" || lower == "paste" {
-			pending = s.pasteFromClipboard(pending)
-			continue
-		}
-
-		if len(pending) > 0 && (lower == "c" || lower == "clear" || lower == "cancel") {
-			pending = nil
-			fmt.Fprintln(s.out, "已清空待下载列表。")
-			continue
-		}
-
-		if len(pending) == 0 {
-			switch {
-			case lower == "help" || lower == "?":
-				s.printHelp()
+		if len(pending) > 0 {
+			if trimmed == "0" {
+				pending = nil
+				fmt.Fprintln(s.out, "已清空待下载列表。")
 				continue
-			case lower == "status":
-				s.printStatus()
-				continue
-			case lower == "overwrite" || strings.HasPrefix(lower, "overwrite "):
-				arg := ""
-				if len(trimmed) > len("overwrite") {
-					arg = strings.ToLower(strings.TrimSpace(trimmed[len("overwrite"):]))
-				}
-				switch arg {
-				case "":
-					overwriteExisting = !overwriteExisting
-				case "on", "true", "1", "yes":
-					overwriteExisting = true
-				case "off", "false", "0", "no":
-					overwriteExisting = false
-				default:
-					fmt.Fprintln(s.out, "提示: 用法为 overwrite 或 overwrite on / overwrite off")
+			}
+			if trimmed == "1" {
+				urls, err := s.readClipboardLinks()
+				if err != nil {
+					fmt.Fprintf(s.out, "错误: 读取剪贴板失败: %v\n", err)
 					continue
 				}
-				if overwriteExisting {
-					fmt.Fprintln(s.out, "同名覆盖已开启（将强制重新下载并覆盖已有 mp4）。")
-				} else {
-					fmt.Fprintln(s.out, "同名覆盖已关闭（将自动跳过已有非空 mp4）。")
+				if len(urls) == 0 {
+					fmt.Fprintln(s.out, "提示: 剪贴板中未找到有效回放链接或文件。")
+					continue
 				}
-				continue
-			case lower == "savefail" || strings.HasPrefix(lower, "savefail "):
-				arg := ""
-				if len(trimmed) > len("savefail") {
-					arg = strings.TrimSpace(trimmed[len("savefail"):])
+				var added, dups int
+				pending, added, dups = appendUniquePending(pending, urls)
+				dupNote := ""
+				if dups > 0 {
+					dupNote = fmt.Sprintf("，已自动去重 %d 条", dups)
 				}
-				s.saveFailedURLs(arg)
+				fmt.Fprintf(s.out, "已从剪贴板读取 %d 条链接（当前共 %d 条%s，按回车开始下载）\n", added, len(pending), dupNote)
 				continue
-			case lower == "install-ffmpeg" || lower == "ffmpeg":
-				if err := s.installFFmpegFunc(s.out); err != nil {
-					fmt.Fprintf(s.out, "错误: 安装 FFmpeg 失败: %v\n", err)
-				} else if ffmpegPath, err := s.findFFmpegFunc(); err == nil {
-					fmt.Fprintf(s.out, "FFmpeg 已就绪: %s\n", ffmpegPath)
+			}
+		} else {
+			switch trimmed {
+			case "0":
+				fmt.Fprintln(s.out, "再见！")
+				return
+			case "1":
+				urls, err := s.readClipboardLinks()
+				if err != nil {
+					fmt.Fprintf(s.out, "错误: 读取剪贴板失败: %v\n", err)
+					continue
 				}
-				continue
-			case lower == "open":
-				if err := s.openDirFunc(s.saveDir); err != nil {
-					fmt.Fprintf(s.out, "错误: 打开保存目录失败: %v\n", err)
-				} else {
-					fmt.Fprintf(s.out, "已打开保存目录: %s\n", displayAbsPath(s.saveDir))
+				if len(urls) == 0 {
+					fmt.Fprintln(s.out, "提示: 剪贴板中未找到有效回放链接或文件。")
+					continue
 				}
+				fmt.Fprintf(s.out, "已从剪贴板读取 %d 条链接，开始下载...\n", len(urls))
+				s.runBatchWithFollowup(urls)
 				continue
-			case lower == "login":
+			case "2":
 				if err := s.loginFunc(s.config); err != nil {
 					fmt.Fprintf(s.out, "错误: 获取 Cookies 失败: %v\n", err)
 				} else {
 					fmt.Fprintln(s.out, "登录成功，Cookies 已更新！")
 				}
 				continue
-			case lower == "retry":
-				if len(s.lastFailedURLs) == 0 {
-					fmt.Fprintln(s.out, "当前没有需要重试的失败链接。")
+			case "3":
+				if err := s.openDirFunc(s.saveDir); err != nil {
+					fmt.Fprintf(s.out, "错误: 打开保存目录失败: %v\n", err)
 				} else {
-					s.downloadBatch(s.lastFailedURLs)
+					fmt.Fprintf(s.out, "已打开保存目录: %s\n", displayAbsPath(s.saveDir))
 				}
 				continue
-			case lower == "dir" || strings.HasPrefix(lower, "dir "):
-				arg := ""
-				if len(trimmed) > 3 {
-					arg = trimmed[4:]
-				}
-				s.updateSaveDir(arg, scanner)
-				continue
-			case lower == "thread" || strings.HasPrefix(lower, "thread "):
-				arg := ""
-				if len(trimmed) > 6 {
-					arg = trimmed[7:]
-				}
-				s.updateThread(arg, scanner)
+			case "4":
+				s.updateSaveDir("", scanner)
 				continue
 			}
 		}
@@ -778,6 +705,6 @@ func (s *InteractiveSession) Run() {
 		fmt.Fprintf(s.out, "\n读取输入时出错: %v\n", err)
 	}
 	if len(pending) > 0 {
-		s.downloadBatch(pending)
+		s.runBatchWithFollowup(pending)
 	}
 }

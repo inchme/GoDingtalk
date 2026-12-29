@@ -5,27 +5,36 @@ package main
 import (
 	"errors"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const cfUnicodeText = 13
 
 var (
-	user32DLL         = syscall.NewLazyDLL("user32.dll")
-	procOpenClipboard = user32DLL.NewProc("OpenClipboard")
-	procCloseClipboard = user32DLL.NewProc("CloseClipboard")
+	user32DLL            = syscall.NewLazyDLL("user32.dll")
+	procOpenClipboard    = user32DLL.NewProc("OpenClipboard")
+	procCloseClipboard   = user32DLL.NewProc("CloseClipboard")
 	procGetClipboardData = user32DLL.NewProc("GetClipboardData")
 
-	procGlobalLock   = kernel32DLL.NewProc("GlobalLock")
-	procGlobalUnlock = kernel32DLL.NewProc("GlobalUnlock")
-	procLstrlenW     = kernel32DLL.NewProc("lstrlenW")
+	procGlobalLock    = kernel32DLL.NewProc("GlobalLock")
+	procGlobalUnlock  = kernel32DLL.NewProc("GlobalUnlock")
+	procLstrlenW      = kernel32DLL.NewProc("lstrlenW")
 	procRtlMoveMemory = kernel32DLL.NewProc("RtlMoveMemory")
 )
 
 // readClipboard reads UTF-16 text from the Windows clipboard using Win32 APIs
 // without converting uintptr values into unsafe.Pointer.
 func readClipboard() (string, error) {
-	r, _, err := procOpenClipboard.Call(0)
+	var r uintptr
+	var err error
+	for i := 0; i < 5; i++ {
+		r, _, err = procOpenClipboard.Call(0)
+		if r != 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if r == 0 {
 		return "", err
 	}
