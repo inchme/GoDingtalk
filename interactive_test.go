@@ -235,9 +235,9 @@ func newTestSession(input string, tmpDir string) (*InteractiveSession, *bytes.Bu
 }
 
 func TestInteractiveSessionRun(t *testing.T) {
-	t.Run("single url then quit", func(t *testing.T) {
+	t.Run("single url then 0 exit", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\nq\n", tmpDir)
+		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\n0\n", tmpDir)
 		var processed []string
 		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
 			processed = append(processed, urlStr)
@@ -256,7 +256,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 
 	t.Run("multi-line batch urls", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		input := "https://example.com/?roomId=1&liveUuid=a\nhttps://example.com/?roomId=2&liveUuid=b\n\nq\n"
+		input := "https://example.com/?roomId=1&liveUuid=a\nhttps://example.com/?roomId=2&liveUuid=b\n\n0\n"
 		s, out, _ := newTestSession(input, tmpDir)
 		var processed []string
 		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
@@ -280,7 +280,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 		if err := os.WriteFile(txtPath, []byte("https://example.com/?roomId=1&liveUuid=a\nhttps://example.com/?roomId=2&liveUuid=b\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		s, out, _ := newTestSession(`"`+txtPath+"\"\n\nq\n", tmpDir)
+		s, out, _ := newTestSession(`"`+txtPath+"\"\n\n0\n", tmpDir)
 		var processed []string
 		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
 			processed = append(processed, urlStr)
@@ -297,27 +297,22 @@ func TestInteractiveSessionRun(t *testing.T) {
 		}
 	})
 
-	t.Run("partial failure then login and retry only failed urls", func(t *testing.T) {
+	t.Run("partial failure then menu 2 relogin and post-failure 1 retry only failed urls", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		u1 := "https://example.com/?roomId=1&liveUuid=a"
 		u2 := "https://example.com/?roomId=2&liveUuid=b"
-		// Answer "n" to the mid-batch re-login prompt to exercise manual login + retry.
-		input := u1 + "\n" + u2 + "\n\nn\nlogin\nretry\nq\n"
+		// Answer "n" to mid-batch prompt, "1" at post-failure prompt to retry only u2.
+		input := u1 + "\n" + u2 + "\n\nn\n1\n0\n"
 		s, out, _ := newTestSession(input, tmpDir)
 
 		attempts := map[string]int{}
-		var loginCalls int
-		s.loginFunc = func(*Config) error {
-			loginCalls++
-			return nil
-		}
 		var retried []string
 		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
 			attempts[urlStr]++
 			if urlStr == u2 && attempts[urlStr] == 1 {
 				return "", time.Time{}, errors.New("登录可能已过期，请使用 -login 参数重新登录")
 			}
-			if loginCalls > 0 {
+			if attempts[urlStr] == 2 {
 				retried = append(retried, urlStr)
 			}
 			return "ok", time.Time{}, nil
@@ -325,14 +320,11 @@ func TestInteractiveSessionRun(t *testing.T) {
 
 		s.Run()
 
-		if loginCalls != 1 {
-			t.Fatalf("loginCalls = %d, want 1", loginCalls)
-		}
 		if !reflect.DeepEqual(retried, []string{u2}) {
 			t.Fatalf("retried = %v, want [%s]", retried, u2)
 		}
-		if !strings.Contains(out.String(), "先输入 login 重新登录") {
-			t.Fatalf("expected relogin hint, got: %s", out.String())
+		if !strings.Contains(out.String(), "输入 1 立即重试") || !strings.Contains(out.String(), "输入 2 导出到 failed_urls.txt") {
+			t.Fatalf("expected post-failure numbered prompt, got: %s", out.String())
 		}
 	})
 
@@ -341,7 +333,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 		u1 := "https://example.com/?roomId=1&liveUuid=a"
 		u2 := "https://example.com/?roomId=2&liveUuid=b"
 		// Blank line accepts default Y for mid-batch re-login prompt.
-		input := u1 + "\n" + u2 + "\n\n\nq\n"
+		input := u1 + "\n" + u2 + "\n\n\n0\n"
 		s, out, _ := newTestSession(input, tmpDir)
 
 		loggedIn := false
@@ -375,7 +367,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 
 	t.Run("skip existing mp4 video", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\nq\n", tmpDir)
+		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\n0\n", tmpDir)
 		s.processURLFunc = func(string, string, int, *Config, string, string, int) (string, time.Time, error) {
 			return "existing", time.Time{}, errVideoAlreadyExists
 		}
@@ -387,25 +379,35 @@ func TestInteractiveSessionRun(t *testing.T) {
 		}
 	})
 
-	t.Run("open command, dir rejects existing file, dedupe, and continuous processedCount", func(t *testing.T) {
+	t.Run("menu 2 login, 3 open, 4 rejects file and persists dir, dedupe, continuous count", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		existingFile := filepath.Join(tmpDir, "not-a-dir.txt")
 		if err := os.WriteFile(existingFile, []byte("hi"), 0644); err != nil {
 			t.Fatal(err)
 		}
+		newDir := filepath.Join(tmpDir, "out videos")
 		u1 := "https://example.com/?roomId=1&liveUuid=a"
 		u2 := "https://example.com/?roomId=2&liveUuid=b"
 		input := strings.Join([]string{
-			"open",
-			`dir "` + existingFile + `"`,
+			"2",
+			"3",
+			"4",
+			`"` + existingFile + `"`,
+			"4",
+			`"` + newDir + `"`,
 			u1,
 			u1, // duplicate should be dropped
 			"",
 			u2,
 			"",
-			"q",
+			"0",
 		}, "\n") + "\n"
-		s, out, _ := newTestSession(input, tmpDir)
+		s, out, cfgPath := newTestSession(input, tmpDir)
+		loginCalls := 0
+		s.loginFunc = func(*Config) error {
+			loginCalls++
+			return nil
+		}
 		opened := ""
 		s.openDirFunc = func(dir string) error {
 			opened = dir
@@ -413,16 +415,25 @@ func TestInteractiveSessionRun(t *testing.T) {
 		}
 		var counts []int
 		var seen []string
-		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, count int) (string, time.Time, error) {
+		var gotDir string
+		s.processURLFunc = func(urlStr, saveDir string, _ int, _ *Config, _, _ string, count int) (string, time.Time, error) {
 			seen = append(seen, urlStr)
 			counts = append(counts, count)
+			gotDir = saveDir
 			return "ok", time.Time{}, nil
 		}
 
 		s.Run()
 
-		if opened != s.saveDir {
-			t.Fatalf("opened = %q, want %q", opened, s.saveDir)
+		if loginCalls != 1 {
+			t.Fatalf("loginCalls = %d, want 1", loginCalls)
+		}
+		if opened == "" {
+			t.Fatal("expected menu 3 to call openDirFunc")
+		}
+		wantDir := filepath.Clean(newDir) + string(filepath.Separator)
+		if gotDir != wantDir {
+			t.Fatalf("gotDir = %q, want %q", gotDir, wantDir)
 		}
 		if !strings.Contains(out.String(), "是一个文件") {
 			t.Fatalf("expected file rejection message, got: %s", out.String())
@@ -436,11 +447,23 @@ func TestInteractiveSessionRun(t *testing.T) {
 		if !reflect.DeepEqual(counts, []int{1, 2}) {
 			t.Fatalf("processedCounts = %v, want [1 2]", counts)
 		}
+
+		rawCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("ReadFile(config.json) error = %v", err)
+		}
+		var saved Config
+		if err := json.Unmarshal(rawCfg, &saved); err != nil {
+			t.Fatalf("Unmarshal(config.json) error = %v", err)
+		}
+		if saved.SaveDirectory != wantDir {
+			t.Fatalf("saved config dir = %q, want %q", saved.SaveDirectory, wantDir)
+		}
 	})
 
 	t.Run("missing cookies auto-triggers login before download", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, _, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\nq\n", tmpDir)
+		s, _, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\n0\n", tmpDir)
 		s.checkCookies = func(string) bool { return false }
 		loginCalls := 0
 		s.loginFunc = func(*Config) error {
@@ -463,7 +486,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 	t.Run("missing ffmpeg keeps failed urls for retry", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		u := "https://example.com/?roomId=1&liveUuid=a"
-		s, out, _ := newTestSession("retry\nq\n", tmpDir)
+		s, out, _ := newTestSession("https://example.com/?roomId=1&liveUuid=a\n\n0\n", tmpDir)
 
 		ffmpegReady := false
 		s.findFFmpegFunc = func() (string, error) {
@@ -478,6 +501,7 @@ func TestInteractiveSessionRun(t *testing.T) {
 			return "ok", time.Time{}, nil
 		}
 
+		// Direct non-interactive downloadBatch keeps failed URLs and prints icon-drop hint.
 		succeeded, failed := s.downloadBatch([]string{u})
 		if succeeded != 0 || !reflect.DeepEqual(failed, []string{u}) {
 			t.Fatalf("downloadBatch() = (%d, %v), want (0, [%s])", succeeded, failed, u)
@@ -485,8 +509,8 @@ func TestInteractiveSessionRun(t *testing.T) {
 		if processCalls != 0 {
 			t.Fatalf("processCalls = %d, want 0 when ffmpeg missing", processCalls)
 		}
-		if !strings.Contains(out.String(), "未找到 ffmpeg") {
-			t.Fatalf("expected missing ffmpeg message, got: %s", out.String())
+		if !strings.Contains(out.String(), "未找到 ffmpeg") || !strings.Contains(out.String(), "先双击程序") {
+			t.Fatalf("expected missing ffmpeg non-interactive hint, got: %s", out.String())
 		}
 
 		ffmpegReady = true
@@ -497,57 +521,28 @@ func TestInteractiveSessionRun(t *testing.T) {
 		}
 	})
 
-	t.Run("dir thread clear status help and eof flush", func(t *testing.T) {
+	t.Run("0 clears pending queue without exiting and EOF flushes pending", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		newDir := filepath.Join(tmpDir, "out videos")
 		input := strings.Join([]string{
-			`dir "` + newDir + `"`,
-			"thread 999",
-			"thread 16",
-			"status",
-			"help",
 			"https://example.com/?roomId=drop&liveUuid=1",
-			"c",
+			"0",
 			"https://example.com/?roomId=eof&liveUuid=2",
 		}, "\n")
-		s, out, cfgPath := newTestSession(input, tmpDir)
+		s, out, _ := newTestSession(input, tmpDir)
 
 		var gotURLs []string
-		var gotDir string
-		var gotThread int
-		s.processURLFunc = func(urlStr, saveDir string, thread int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
+		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
 			gotURLs = append(gotURLs, urlStr)
-			gotDir = saveDir
-			gotThread = thread
 			return "ok", time.Time{}, nil
 		}
 
 		s.Run()
 
-		wantDir := filepath.Clean(newDir) + string(filepath.Separator)
-		if gotDir != wantDir {
-			t.Fatalf("gotDir = %q, want %q", gotDir, wantDir)
-		}
-		if gotThread != 16 {
-			t.Fatalf("gotThread = %d, want 16", gotThread)
-		}
 		if !reflect.DeepEqual(gotURLs, []string{"https://example.com/?roomId=eof&liveUuid=2"}) {
 			t.Fatalf("gotURLs = %v, want only EOF url", gotURLs)
 		}
-		if !strings.Contains(out.String(), "1-100") || !strings.Contains(out.String(), "已清空待下载列表") {
-			t.Fatalf("unexpected output: %s", out.String())
-		}
-
-		rawCfg, err := os.ReadFile(cfgPath)
-		if err != nil {
-			t.Fatalf("ReadFile(config.json) error = %v", err)
-		}
-		var saved Config
-		if err := json.Unmarshal(rawCfg, &saved); err != nil {
-			t.Fatalf("Unmarshal(config.json) error = %v", err)
-		}
-		if saved.ThreadCount != 16 || saved.SaveDirectory != wantDir {
-			t.Fatalf("saved config = %+v, want thread=16 dir=%q", saved, wantDir)
+		if !strings.Contains(out.String(), "已清空待下载列表") {
+			t.Fatalf("expected clear message, got: %s", out.String())
 		}
 	})
 }
@@ -806,12 +801,9 @@ func TestExtractAndDownloadPortableFFmpeg(t *testing.T) {
 }
 
 func TestInteractiveSessionNewCommands(t *testing.T) {
-	origOverwrite := overwriteExisting
-	t.Cleanup(func() { overwriteExisting = origOverwrite })
-
-	t.Run("v pastes multi-line clipboard links and downloads", func(t *testing.T) {
+	t.Run("menu 1 reads multi-line clipboard links and downloads immediately", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, out, _ := newTestSession("v\n\nq\n", tmpDir)
+		s, out, _ := newTestSession("1\n0\n", tmpDir)
 		s.readClipboardFunc = func() (string, error) {
 			return "分享1：https://example.com/?roomId=1&liveUuid=a，快看\n# 注释\nhttps://example.com/?roomId=2&liveUuid=b\n", nil
 		}
@@ -826,35 +818,50 @@ func TestInteractiveSessionNewCommands(t *testing.T) {
 		if len(processed) != 2 {
 			t.Fatalf("processed = %v, want 2 URLs", processed)
 		}
-		if !strings.Contains(out.String(), "已从剪贴板读取 2 条链接") {
+		if !strings.Contains(out.String(), "已从剪贴板读取 2 条链接，开始下载") {
 			t.Fatalf("unexpected output: %s", out.String())
+		}
+		if !strings.Contains(out.String(), "1. 读取剪贴板链接并下载") || !strings.Contains(out.String(), "0. 退出") {
+			t.Fatalf("expected numbered menu, got: %s", out.String())
 		}
 	})
 
-	t.Run("overwrite toggle and explicit on/off", func(t *testing.T) {
-		overwriteExisting = false
+	t.Run("menu 1 while pending appends unique clipboard links", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, out, _ := newTestSession("overwrite\nstatus\noverwrite off\nq\n", tmpDir)
+		u1 := "https://example.com/?roomId=1&liveUuid=a"
+		u2 := "https://example.com/?roomId=2&liveUuid=b"
+		s, out, _ := newTestSession(u1+"\n1\n\n0\n", tmpDir)
+		s.readClipboardFunc = func() (string, error) {
+			return u1 + "\n" + u2 + "\n", nil
+		}
+		var processed []string
+		s.processURLFunc = func(urlStr, _ string, _ int, _ *Config, _, _ string, _ int) (string, time.Time, error) {
+			processed = append(processed, urlStr)
+			return "ok", time.Time{}, nil
+		}
+
 		s.Run()
-		if overwriteExisting {
-			t.Fatalf("overwriteExisting = true, want false after 'overwrite off'")
+
+		if !reflect.DeepEqual(processed, []string{u1, u2}) {
+			t.Fatalf("processed = %v, want [%s %s]", processed, u1, u2)
 		}
-		if !strings.Contains(out.String(), "同名覆盖已开启") || !strings.Contains(out.String(), "同名覆盖: 是") || !strings.Contains(out.String(), "同名覆盖已关闭") {
-			t.Fatalf("unexpected output: %s", out.String())
+		if !strings.Contains(out.String(), "已自动去重 1 条") {
+			t.Fatalf("expected dedupe message, got: %s", out.String())
 		}
 	})
 
-	t.Run("savefail exports lastFailedURLs", func(t *testing.T) {
+	t.Run("post-failure option 2 exports failed_urls.txt", func(t *testing.T) {
 		tmpDir := t.TempDir()
+		t.Chdir(tmpDir)
 		failURL := "https://example.com/?roomId=9&liveUuid=bad"
-		outPath := filepath.Join(tmpDir, "exports", "failed.txt")
-		s, out, _ := newTestSession(failURL+"\n\nsavefail \""+outPath+"\"\nq\n", tmpDir)
+		s, out, _ := newTestSession(failURL+"\n\n2\n0\n", tmpDir)
 		s.processURLFunc = func(string, string, int, *Config, string, string, int) (string, time.Time, error) {
 			return "", time.Time{}, errors.New("network timeout")
 		}
 
 		s.Run()
 
+		outPath := filepath.Join(tmpDir, "failed_urls.txt")
 		data, err := os.ReadFile(outPath)
 		if err != nil {
 			t.Fatalf("ReadFile(%s) error = %v", outPath, err)
@@ -870,7 +877,7 @@ func TestInteractiveSessionNewCommands(t *testing.T) {
 	t.Run("missing ffmpeg auto-install prompt proceeds immediately", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		u := "https://example.com/?roomId=1&liveUuid=a"
-		s, out, _ := newTestSession(u+"\n\nY\nq\n", tmpDir)
+		s, out, _ := newTestSession(u+"\n\nY\n0\n", tmpDir)
 		ready := false
 		installCalls := 0
 		s.findFFmpegFunc = func() (string, error) {
@@ -900,21 +907,25 @@ func TestInteractiveSessionNewCommands(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit install-ffmpeg command", func(t *testing.T) {
+	t.Run("missing ffmpeg prompt declined returns cleanly", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		s, out, _ := newTestSession("install-ffmpeg\nq\n", tmpDir)
-		called := false
+		u := "https://example.com/?roomId=1&liveUuid=a"
+		s, out, _ := newTestSession(u+"\n\nn\n\n0\n", tmpDir)
+		s.findFFmpegFunc = func() (string, error) {
+			return "", errors.New("未找到 ffmpeg")
+		}
+		installCalls := 0
 		s.installFFmpegFunc = func(w io.Writer) error {
-			called = true
+			installCalls++
 			return nil
 		}
 
 		s.Run()
 
-		if !called {
-			t.Fatal("expected installFFmpegFunc to be called")
+		if installCalls != 0 {
+			t.Fatalf("installCalls = %d, want 0 when declined", installCalls)
 		}
-		if !strings.Contains(out.String(), "FFmpeg 已就绪") {
+		if !strings.Contains(out.String(), "放好 ffmpeg.exe 后可选择 1 重试") {
 			t.Fatalf("unexpected output: %s", out.String())
 		}
 	})
