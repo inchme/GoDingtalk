@@ -1,6 +1,6 @@
 # 变更日志（CHANGELOG）
 
-> 本仓库（`inchme/GoDingtalk`）基于原作者项目 **[NAXG/GoDingtalk](https://github.com/NAXG/GoDingtalk)**（基线提交 `4ea8462`）进行二次开发与优化，继续遵循 MIT 许可证，并完整保留原有命令行参数兼容性。感谢原作者的开源贡献。
+> 本仓库（`inchme/GoDingtalk`）为**个人自用修改版**，基于原作者项目 **[NAXG/GoDingtalk](https://github.com/NAXG/GoDingtalk)**（基线提交 `4ea8462`）进行二次开发与优化，继续遵循 MIT 许可证，并完整保留原有命令行参数兼容性。感谢原作者的开源贡献。
 
 ---
 
