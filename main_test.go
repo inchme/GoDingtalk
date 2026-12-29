@@ -277,6 +277,19 @@ func TestCheckCookiesValid(t *testing.T) {
 	if checkCookiesValid(cookiesFile) {
 		t.Errorf("checkCookiesValid() = true for invalid cookies, want false")
 	}
+
+	// 测试空或仅空白的 LV_PC_SESSION
+	for _, content := range []string{
+		`{"LV_PC_SESSION": ""}`,
+		`{"LV_PC_SESSION": "   "}`,
+	} {
+		if err := os.WriteFile(cookiesFile, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if checkCookiesValid(cookiesFile) {
+			t.Errorf("checkCookiesValid(%s) = true, want false", content)
+		}
+	}
 }
 
 func TestSanitizeFileName(t *testing.T) {
@@ -307,6 +320,9 @@ func TestVideoName(t *testing.T) {
 	}
 	if got := videoName("a/b", publishedAt); got != "a_b_20250304_090507" {
 		t.Fatalf("videoName() = %q, want %q", got, "a_b_20250304_090507")
+	}
+	if got := videoName("a\tb\nc\rd", publishedAt); got != "a_b_c_d_20250304_090507" {
+		t.Fatalf("videoName() with control chars = %q, want %q", got, "a_b_c_d_20250304_090507")
 	}
 	if got := videoName("", publishedAt); got != "_20250304_090507" {
 		t.Fatalf("empty title behavior changed: %q", got)
