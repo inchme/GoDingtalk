@@ -4,6 +4,17 @@
 
 保存的文件按「标题_发布时间」命名（如 `周会_20250101_080000.mp4`），降低同名视频覆盖风险；接口未返回发布时间时仍只使用标题。
 
+> **项目来源说明**：本项目（`inchme/GoDingtalk`）基于原作者项目 **[NAXG/GoDingtalk](https://github.com/NAXG/GoDingtalk)**（基线提交 `4ea8462`）进行二次开发与优化，继续遵循 MIT 许可证，并保留 100% 原有命令行参数兼容。感谢原作者的开源贡献！
+
+## 相比原版的主要改动
+
+- **零命令行交互与批量下载**：双击 `.exe` 直接进入交互窗口（不闪退），支持单条/多条链接粘贴、钉钉分享文案 URL 自动提取、`v` / `paste` 原生剪贴板读取、一次拖入一个或多个 `urls.txt` 到窗口或直接拖到 `.exe` 图标上；支持自动去重、自动跳过已下载的同名非空 `.mp4`（可配合 `-overwrite` / `overwrite` 强制覆盖）、失败项 `retry` 与 `savefail` 导出、登录过期途中自动提示续登，以及 `dir` / `thread` / `open` / `status` / `login` 等内置命令与配置持久化。
+- **Windows 零门槛适配**：未安装 Chrome 时自动回退使用系统自带的 **Microsoft Edge**；缺少 FFmpeg 时交互提示一键自动安装（优先 `winget`，回退下载便携版 `ffmpeg.exe` 到程序同目录，并额外检测 `C:\ffmpeg\bin` 与 WinGet 默认路径）；独立控制台防闪退暂停、ANSI 进度条启用与窗口标题设置；Windows 文件名合规清理（过滤控制字符、裁剪末尾空格/点、避开 `CON`/`NUL`/`COM1` 等保留设备名）。
+- **下载器与稳定性加固**：FFmpeg 先输出临时文件再原子重命名为最终 `.mp4`（避免中断留下残缺文件）；进度条实时显示下载速度与 ETA 且单调稳定到达 `100%`；修复分片下载提前失败时的 goroutine 泄漏、关闭进度条时的死锁、进度条打印竞态、`Write`/`Close` 未检错、UTF-8 BOM / 截断 `#EXT-X-STREAM-INF:` / AES 十六进制 `0x...` IV 与填充越界问题；`ResolveURL` 改用标准库 `url.ResolveReference`；增加分片失败退避重试与真实底层错误透传；监听 `SIGINT`/`SIGTERM` 清理活跃临时目录；自动创建保存目录与 Cookies 父目录；查询参数做 URL 编码。
+- **构建与发版优化**：`build.sh` 开启 `set -euo pipefail` 并注入 `main.Version`；`.github/workflows/release.yml` 支持网页一键 `workflow_dispatch` 发版；补充云环境配置 `.agents/environment.json` 与单元测试。
+
+完整的版本变更记录请查看 [CHANGELOG.md](./CHANGELOG.md)。
+
 ## 前提条件
 
 - **FFmpeg** (用于视频格式转换，程序在下载前会自动检查是否可用；Windows 下缺少时可按提示**一键自动安装**，支持优先调用 `winget` 或自动下载便携版 `ffmpeg.exe` 到程序同目录，也可手动放入)
@@ -119,8 +130,9 @@ Windows 下直接双击 `GoDingtalk.exe` 即可进入交互式下载窗口（出
 
 本工具仅供学习和研究目的。下载的视频仅供个人学习使用，请勿传播或用于商业用途。
 
-## 参考
+## 参考与致谢
 
+- 原项目（原作者）：[NAXG/GoDingtalk](https://github.com/NAXG/GoDingtalk)
 - M3U8 下载器: https://gitee.com/edmund-shelby/m3u8-downloader
 
 ## 许可证
